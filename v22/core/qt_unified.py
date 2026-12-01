@@ -121,7 +121,7 @@ class Unified(UpgradeWindow):
         srcbox=selector('來源照片庫／外部資料夾',sources,'瀏覽來源…')
         sub=QComboBox();l.addWidget(QLabel('整理範圍'));l.addWidget(sub)
         children=QCheckBox('包含子資料夾');children.setChecked(True);l.addWidget(children)
-        mode=QComboBox();mode.addItems(['保留原結構','依日期分年／月']);l.addWidget(mode);rename=QCheckBox('依日期統一命名（無可靠日期則保留）');l.addWidget(rename)
+        mode=QComboBox();mode.addItems(['保留原結構','依日期分年／完整日期']);l.addWidget(mode);rename=QCheckBox('依日期統一命名（無可靠日期則保留）');l.addWidget(rename)
         l.addWidget(QLabel('先複製並驗證；完成後才詢問是否刪除來源。原地整理請使用原有整理頁。'))
         status=QLabel();status.setWordWrap(True);l.addWidget(status)
         b=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);ok=b.button(QDialogButtonBox.StandardButton.Ok);ok.setText('產生預覽');b.button(QDialogButtonBox.StandardButton.Cancel).setText('取消');l.addWidget(b)
