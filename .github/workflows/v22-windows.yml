@@ -1,7 +1,7 @@
 name: V2.2 Windows integration
 on:
   push:
-    branches: [develop/v2.2-integration]
+    branches: [develop/v2.2-beta5]
   workflow_dispatch:
     inputs:
       publish:
@@ -36,7 +36,7 @@ jobs:
           name: PHOTO_MANAGER-Windows-integration
           path: v22/PHOTO_MANAGER-Windows.zip
       - name: Publish Windows prerelease
-        if: (github.event_name == 'workflow_dispatch' && inputs.publish) || contains(github.event.head_commit.message, '[beta.4]')
+        if: (github.event_name == 'workflow_dispatch' && inputs.publish) || contains(github.event.head_commit.message, '[beta.5]')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create v2.2-beta.4 v22/PHOTO_MANAGER-Windows.zip --target "${{ github.sha }}" --prerelease --title "PHOTO_MANAGER V2.2 Beta 4" --notes "兩個工作區共用右上切換鍵，版權資訊集中於關於軟體。請複驗第 4 項。"
+        run: gh release create v2.2-beta.5 v22/PHOTO_MANAGER-Windows.zip --target "${{ github.sha }}" --prerelease --title "PHOTO_MANAGER V2.2 Beta 5" --notes "自用驗收候選版：直接匯入主庫、完整日期分類、保留來源。iPhone 使用 Windows 匯入資料夾。"
