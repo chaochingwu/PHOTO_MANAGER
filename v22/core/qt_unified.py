@@ -85,8 +85,8 @@ class Unified(UpgradeWindow):
             else:self.reload_library()
 
     def import_page(self):
-        w=QWidget();l=QVBoxLayout(w);l.addWidget(QLabel('Import · 匯入照片（TAG 非必填）'));l.addWidget(QLabel('先安全保存，再選擇整理。原始檔案不刪除、不覆蓋。'))
-        for t,f in [('快速匯入 · SHA256 去重',self.quick_import),('Google Takeout · ZIP 健檢',self.audit),('Google Takeout · 確認匯入',self.takeout),('匯出照片索引 HTML / CSV',self.export_index),('匯出選取照片 XMP',self.export_xmp),('全庫日期健檢報告',self.date_report),('備份 TAG 資料庫快照',self.backup_tags),('停止可取消的背景工作',lambda:self.lib.cancel.set())]:l.addWidget(btn(t,f))
+        w=QWidget();l=QVBoxLayout(w);l.addWidget(QLabel('Import · 匯入照片（TAG 非必填）'));l.addWidget(QLabel('直接匯入主庫。原始檔案不刪除、不覆蓋。'))
+        for t,f in [('iPhone（本機匯入資料夾）／SD Card／硬碟 → 主庫',self.quick_import),('Google Takeout · ZIP 健檢',self.audit),('Google Takeout · 確認匯入',self.takeout),('匯出照片索引 HTML / CSV',self.export_index),('匯出選取照片 XMP',self.export_xmp),('全庫日期健檢報告',self.date_report),('備份 TAG 資料庫快照',self.backup_tags),('停止可取消的背景工作',lambda:self.lib.cancel.set())]:l.addWidget(btn(t,f))
         l.addStretch();return w
     def folder(self,t):return QFileDialog.getExistingDirectory(self,t)
     def report_path(self):
@@ -97,7 +97,7 @@ class Unified(UpgradeWindow):
         return p
     def quick_import(self):
         if not self.lib.guard():return
-        from master_import import plan,run,delete_verified,deletion_blockers
+        from master_import import plan,run
         from catalog import Catalog
         from PySide6.QtWidgets import QComboBox,QCheckBox,QPushButton,QHBoxLayout
         from scope_folders import folders
@@ -121,8 +121,8 @@ class Unified(UpgradeWindow):
         srcbox=selector('來源照片庫／外部資料夾',sources,'瀏覽來源…')
         sub=QComboBox();l.addWidget(QLabel('整理範圍'));l.addWidget(sub)
         children=QCheckBox('包含子資料夾');children.setChecked(True);l.addWidget(children)
-        mode=QComboBox();mode.addItems(['保留原結構','依日期分年／完整日期']);l.addWidget(mode);rename=QCheckBox('依日期統一命名（無可靠日期則保留）');l.addWidget(rename)
-        l.addWidget(QLabel('先複製並驗證；完成後才詢問是否刪除來源。原地整理請使用原有整理頁。'))
+        mode=QComboBox();mode.addItems(['保留原結構','依日期分年／完整日期']);mode.setCurrentIndex(1);l.addWidget(mode);rename=QCheckBox('依日期統一命名（無可靠日期則保留）');rename.setChecked(True);l.addWidget(rename)
+        l.addWidget(QLabel('直接匯入主庫，驗證 SHA256，永遠保留來源。iPhone 請先使用 Windows 照片匯入至本機資料夾。'))
         status=QLabel();status.setWordWrap(True);l.addWidget(status)
         b=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);ok=b.button(QDialogButtonBox.StandardButton.Ok);ok.setText('產生預覽');b.button(QDialogButtonBox.StandardButton.Cancel).setText('取消');l.addWidget(b)
         def check():
@@ -156,14 +156,7 @@ class Unified(UpgradeWindow):
             t=QPlainTextEdit('\n'.join(f'{e.action}: {e.source} → {e.relative}' for e in items));t.setReadOnly(True);v.addWidget(t);b=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);b.accepted.connect(p.accept);b.rejected.connect(p.reject);v.addWidget(b)
             if p.exec()!=QDialog.DialogCode.Accepted:return
             def complete(batch):
-                self.reload_library();c=Catalog(db)
-                try:reasons=deletion_blockers(c,src.resolve(),items)
-                finally:c.close()
-                if reasons:QMessageBox.information(self,'主庫已驗證，來源保留',f'{len(items)} 筆 SHA256／TAG 驗證通過。\n'+'\n'.join(reasons[:15]));return
-                q=QMessageBox(self);q.setWindowTitle('主庫匯入完成');q.setText(f'{len(items)} 筆 SHA256／TAG 驗證通過。\n是否刪除已驗證來源檔案？\n來源：{src}');keep=q.addButton('保留來源（預設）',QMessageBox.ButtonRole.RejectRole);remove=q.addButton('刪除來源…',QMessageBox.ButtonRole.DestructiveRole);q.setDefaultButton(keep);q.exec()
-                if q.clickedButton()!=remove:return
-                if QMessageBox.question(self,'再次確認',f'永久刪除 {len(items)} 個已驗證來源檔案？\n不刪除其他檔案或資料夾。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
-                self.lib.task(lambda:delete_verified(db,src,dest,items,batch,True),lambda n:(self.reload_library(),QMessageBox.information(self,'完成',f'已刪除 {n} 個來源檔案')))
+                self.reload_library();QMessageBox.information(self,'主庫匯入完成',f'{len(items)} 筆 SHA256／TAG 驗證通過。來源全部保留。')
             self.lib.task(lambda:run(db,src,dest,items,cancel),complete)
         classification='date' if mode.currentIndex()==1 else 'preserve';recursive=children.isChecked();do_rename=rename.isChecked()
         self.lib.task(lambda:plan(db,src,dest,classification,recursive,do_rename,cancel),planned)
@@ -195,15 +188,13 @@ class Unified(UpgradeWindow):
         archives,_=QFileDialog.getOpenFileNames(self,'選取同一資料夾內的 Takeout ZIP','','ZIP (*.zip)')
         if not archives:return
         src=Path(archives[0]).parent
-        p,_=QFileDialog.getOpenFileName(self,'已完成健檢報告','','JSON (*.json)')
-        if not p:return
         try:
-            d=json.loads(Path(p).read_text(encoding='utf-8'))
-            if d['errors'] or d['incomplete'] or not d['library_comparison']:raise ValueError('需無錯誤且已比對主庫的報告')
-            dest=self.folder('獨立匯入目的地');
+            dest=self.folder('選擇已登錄的正式主庫')
             if not dest:return
-            if QMessageBox.question(self,'確認匯入',f'{d["counts"]}\n保留 ZIP，驗證 SHA256。繼續？')!=QMessageBox.StandardButton.Yes:return
-            self.lib.task(lambda:run(src,dest,self.lib.c.path,HOME/'takeout_hashes.sqlite',cancel=self.lib.cancel.is_set,approved=d['media'],selected=archives),self.reload_library)
+            dest=Path(dest).resolve()
+            if not any(Path(x['root'])==dest and x['role']=='primary' for x in self.lib.c.sources()):raise ValueError('請先登錄正式主庫')
+            if QMessageBox.question(self,'確認匯入',f'直接匯入主庫：{dest}。保留 ZIP，不覆蓋照片。繼續？')!=QMessageBox.StandardButton.Yes:return
+            self.lib.task(lambda:run(src,dest,self.lib.c.path,HOME/'takeout_hashes.sqlite',cancel=self.lib.cancel.is_set,selected=archives,primary=True),lambda counts:(self.reload_library(),QMessageBox.information(self,'Takeout 完成',str(counts))))
         except Exception as e:self.lib.error(e)
     def export_index(self):
         if not self.lib.guard():return
