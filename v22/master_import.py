@@ -63,7 +63,7 @@ def plan(db,source,dest,mode='preserve',recursive=True,rename=False,cancel=lambd
             if not recursive and p.parent!=source:continue
             check_file(p,source);st=p.stat();h=sha256(p);pid,tags,override=metadata(c,p);d=day(p,override)
             if mode=='date':
-                folder=Path(d[:4],d[:7] if managed else d[5:7]) if d else Path('日期待確認')
+                folder=Path(d[:4],d) if d else Path('日期待確認')
             else:folder=p.relative_to(source).parent
             if managed:folder=Path('VIDEOS' if p.suffix.lower() in VIDEO else 'PHOTOS')/folder
             name=p.name
