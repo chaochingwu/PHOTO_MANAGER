@@ -34,10 +34,10 @@ def files(root,cancel):
 
 def date_folder(p):
     value=capture_date(p)
-    if value:return value[:4]+'/'+value[5:7]
+    if value:return value[:4]+'/'+value
     for m in PAT.finditer(p.stem):
         try:
-            d=date(*map(int,m.groups()));return f'{d.year:04d}/{d.month:02d}'
+            d=date(*map(int,m.groups()));return f'{d.year:04d}/{d.isoformat()}'
         except ValueError:pass
     return '日期待確認'
 
