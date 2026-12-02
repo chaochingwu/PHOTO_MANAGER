@@ -1,0 +1,50 @@
+name: V2.3 Windows Beta build
+on:
+  push:
+    branches: ['develop/v2.3-clean']
+    paths: ['v23/beta/PHOTO_MANAGER_V2.3_BETA1_Windows_Launcher.zip','.github/workflows/v23-windows-beta.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Extract candidate source
+        shell: pwsh
+        run: Expand-Archive -LiteralPath v23/beta/PHOTO_MANAGER_V2.3_BETA1_Windows_Launcher.zip -DestinationPath candidate -Force
+      - name: Install dependencies
+        run: python -m pip install -r candidate/requirements.txt "pyinstaller>=6.11,<7"
+      - name: Compile and test
+        working-directory: candidate/v23
+        shell: pwsh
+        run: |
+          python -m compileall -q .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest metadata_reader catalog_db -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Qt GUI smoke test
+        working-directory: candidate/v23
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python main.py --smoke
+      - name: Build Windows executable
+        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name PHOTO_MANAGER --collect-all pillow_heif candidate/v23/main.py
+      - name: Validate executable present
+        shell: pwsh
+        run: |
+          if (!(Test-Path dist/PHOTO_MANAGER/PHOTO_MANAGER.exe)) { throw "Executable not produced" }
+          Copy-Item candidate/README_先讀我.txt dist/PHOTO_MANAGER/
+          Compress-Archive -Path dist/PHOTO_MANAGER/* -DestinationPath PHOTO_MANAGER_V2.3_BETA1_Windows.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PHOTO_MANAGER_V2.3_BETA1_Windows
+          path: PHOTO_MANAGER_V2.3_BETA1_Windows.zip
+          if-no-files-found: error
