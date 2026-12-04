@@ -22,6 +22,19 @@ jobs:
         run: python -m pip install -r candidate/requirements.txt "pyinstaller>=6.11,<7"
       - name: Prepare bundled CJK font
         run: python candidate/v23/prepare_font.py
+      - name: Independent Qt font probe
+        env:
+          QT_QPA_PLATFORM: windows
+          PYTHONUTF8: '1'
+        run: |
+          Copy-Item .github/qa/font_probe.py candidate/v23/font_probe.py
+          python candidate/v23/font_probe.py gui-qa
+      - name: Upload font probe evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: R08_FONT_PROBE
+          path: gui-qa/font_probe.png
       - name: Compile and test
         working-directory: candidate/v23
         shell: pwsh
