@@ -37,7 +37,7 @@ jobs:
           path: gui-qa/font_probe.png
       - name: Correct Unicode glyph validation
         run: |
-          python -c "from pathlib import Path; p=Path('candidate/v23/main.py'); s=p.read_text(encoding='utf-8'); assert 'QFontMetrics(app.font()).inFont(c)' in s; p.write_text(s.replace('QFontMetrics(app.font()).inFont(c)', 'QFontMetrics(app.font()).inFontUcs4(ord(c))'), encoding='utf-8')"
+          python -c "from pathlib import Path; import re; p=Path('candidate/v23/main.py'); s=p.read_text(encoding='utf-8'); print([line for line in s.splitlines() if 'inFont' in line]); s,n=re.subn(r'\.inFont\(\s*c\s*\)', '.inFontUcs4(ord(c))', s); assert n>0; p.write_text(s,encoding='utf-8')"
       - name: Compile and test
         working-directory: candidate/v23
         shell: pwsh
