@@ -40,7 +40,7 @@ jobs:
           PYTHONUTF8: '1'
           PYTHONIOENCODING: utf-8
         run: |
-          python -c "from pathlib import Path; import re; p=Path('candidate/v23/main.py'); s=p.read_text(encoding='utf-8'); s,n=re.subn(r'\.inFont\(\s*c\s*\)', '.inFontUcs4(ord(c))', s); assert n>0; p.write_text(s,encoding='utf-8')"
+          python .github/qa/fix_glyph_checks.py
       - name: Compile and test
         working-directory: candidate/v23
         shell: pwsh
