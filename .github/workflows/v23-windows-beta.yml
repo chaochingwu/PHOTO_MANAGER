@@ -35,6 +35,8 @@ jobs:
       - name: Qt GUI smoke test
         working-directory: candidate/v23
         env:
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: utf-8
           QT_QPA_PLATFORM: windows
           PM_QA_OUTPUT: ${{ github.workspace }}/gui-qa
         run: python main.py --smoke
