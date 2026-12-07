@@ -29,7 +29,7 @@ jobs:
         run: |
           $source = 'v23/beta/PHOTO_MANAGER_V23_BETA10_R11_CI_SOURCE.zip'
           $actual = (Get-FileHash -Algorithm SHA256 $source).Hash.ToLowerInvariant()
-          if ($actual -ne '10ec14c4ba0c39039b3a4d7a4c66db0a645f370b4a95d51d513064a184d06e3e') { throw "Unexpected source SHA-256: $actual" }
+          if ($actual -ne 'ecf3c55738536295b627646312a6767c975d851cf8379595695c60e851d24274') { throw "Unexpected source SHA-256: $actual" }
           python -m zipfile -t $source
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Expand-Archive -LiteralPath $source -DestinationPath candidate
