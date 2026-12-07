@@ -1,46 +1,48 @@
-name: V2.3 Windows Beta build
+name: V2.3 Beta 10 Windows
 on:
   push:
     branches: ['develop/v2.3-clean']
-    paths: ['v23/beta/PHOTO_MANAGER_V2.3_BETA1_Windows_Launcher.zip','.github/workflows/v23-windows-beta.yml']
+    paths:
+      - 'v23/beta/PHOTO_MANAGER_V23_BETA10_R11_CI_SOURCE.zip'
+      - '.github/workflows/v23-windows-beta.yml'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+      QT_QPA_PLATFORM: windows
+      RELEASE_ZIP: PHOTO_MANAGER_V2.3_BETA10_R11_Windows.zip
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Extract candidate source
+      - name: Verify and extract exact R11 source
         shell: pwsh
-        run: Expand-Archive -LiteralPath v23/beta/PHOTO_MANAGER_V2.3_BETA1_Windows_Launcher.zip -DestinationPath candidate -Force
+        run: |
+          $source = 'v23/beta/PHOTO_MANAGER_V23_BETA10_R11_CI_SOURCE.zip'
+          $actual = (Get-FileHash -Algorithm SHA256 $source).Hash.ToLowerInvariant()
+          if ($actual -ne 'e561eb7ede82c9835b90318a7cd5d7e7cec7361be4e36df6c3b2a14671dd0f88') { throw "Unexpected source SHA-256: $actual" }
+          python -m zipfile -t $source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive -LiteralPath $source -DestinationPath candidate
       - name: Install dependencies
         run: python -m pip install -r candidate/requirements.txt "pyinstaller>=6.11,<7"
       - name: Prepare bundled CJK font
         run: python candidate/v23/prepare_font.py
       - name: Independent Qt font probe
-        env:
-          QT_QPA_PLATFORM: windows
-          PYTHONUTF8: '1'
+        shell: pwsh
         run: |
           Copy-Item .github/qa/font_probe.py candidate/v23/font_probe.py
           python candidate/v23/font_probe.py gui-qa
-      - name: Upload font probe evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: R08_FONT_PROBE
-          path: gui-qa/font_probe.png
-      - name: Correct Unicode glyph validation
-        env:
-          PYTHONUTF8: '1'
-          PYTHONIOENCODING: utf-8
-        run: |
-          python .github/qa/fix_glyph_checks.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Compile and test
         working-directory: candidate/v23
         shell: pwsh
@@ -51,30 +53,88 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest metadata_reader catalog_db -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Qt GUI smoke test
+      - name: Smoke test the source on Windows
         working-directory: candidate/v23
-        env:
-          PYTHONUTF8: '1'
-          PYTHONIOENCODING: utf-8
-          QT_QPA_PLATFORM: windows
-          PM_QA_OUTPUT: ${{ github.workspace }}/gui-qa
-        run: python main.py --smoke
-      - name: Upload GUI QA evidence
-        uses: actions/upload-artifact@v4
-        with:
-          name: R08_GUI_QA
-          path: gui-qa/*.png
-          if-no-files-found: error
-      - name: Build Windows executable
-        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name PHOTO_MANAGER --icon candidate/v23/assets/app.ico --add-data "candidate/v23/assets;assets" --collect-all pillow_heif --hidden-import send2trash.win.modern candidate/v23/main.py
-      - name: Validate executable present
         shell: pwsh
         run: |
-          if (!(Test-Path dist/PHOTO_MANAGER/PHOTO_MANAGER.exe)) { throw "Executable not produced" }
-          Copy-Item candidate/README_先讀我.txt dist/PHOTO_MANAGER/
-          Compress-Archive -Path dist/PHOTO_MANAGER/* -DestinationPath PHOTO_MANAGER_V2.3_BETA9_R08_Windows.zip -Force
+          $env:LOCALAPPDATA = (New-Item -Type Directory "$env:RUNNER_TEMP/pm-source-profile").FullName
+          $env:PM_QA_OUTPUT = "$env:GITHUB_WORKSPACE/gui-qa/source"
+          python main.py --smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Windows executable
+        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name PHOTO_MANAGER --icon candidate/v23/assets/app.ico --add-data "candidate/v23/assets;assets" --collect-all pillow_heif --hidden-import send2trash.win.modern candidate/v23/main.py
+      - name: Smoke test packaged EXE from an isolated copy
+        shell: pwsh
+        run: |
+          $root = (New-Item -Type Directory "$env:RUNNER_TEMP/pm-package").FullName
+          $env:LOCALAPPDATA = (New-Item -Type Directory "$env:RUNNER_TEMP/pm-exe-profile").FullName
+          $env:PM_QA_OUTPUT = "$env:GITHUB_WORKSPACE/gui-qa/packaged"
+          Copy-Item dist/PHOTO_MANAGER "$root/PHOTO_MANAGER" -Recurse
+          $exe = "$root/PHOTO_MANAGER/PHOTO_MANAGER.exe"
+          if (!(Test-Path -LiteralPath $exe)) { throw "EXE not found" }
+          $p = Start-Process -FilePath $exe -WorkingDirectory "$root/PHOTO_MANAGER" -ArgumentList "--smoke" -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "Packaged EXE smoke timed out" }
+          if ($p.ExitCode -ne 0) { throw "Packaged EXE smoke failed: $($p.ExitCode)" }
+          if (!(Get-ChildItem -LiteralPath $env:PM_QA_OUTPUT -Filter '*.png')) { throw "No packaged GUI evidence" }
+      - name: Save Windows GUI smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PHOTO_MANAGER_BETA10_R11_GUI
+          path: gui-qa/**/*.png
+          if-no-files-found: warn
+      - name: Package and verify Windows ZIP
+        shell: pwsh
+        run: |
+          @'
+          PHOTO_MANAGER V2.3 Beta 10 R11 (Windows x64)
+          Unzip the entire file. Open PHOTO_MANAGER/PHOTO_MANAGER.exe.
+          Keep the complete PHOTO_MANAGER folder together; do not copy the EXE alone.
+          This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
+          '@ | Set-Content -LiteralPath dist/PHOTO_MANAGER/README.txt -Encoding utf8
+          Compress-Archive -Path dist/PHOTO_MANAGER -DestinationPath $env:RELEASE_ZIP
+          python -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; assert 'PHOTO_MANAGER/PHOTO_MANAGER.exe' in z.namelist(); assert z.read('PHOTO_MANAGER/PHOTO_MANAGER.exe')[:2] == b'MZ'" $env:RELEASE_ZIP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash -Algorithm SHA256 $env:RELEASE_ZIP).Hash.ToLowerInvariant()
+          "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PHOTO_MANAGER_V2.3_BETA9_R08_Windows
-          path: PHOTO_MANAGER_V2.3_BETA9_R08_Windows.zip
+          name: PHOTO_MANAGER_BETA10_R11_RELEASE
+          path: |
+            PHOTO_MANAGER_V2.3_BETA10_R11_Windows.zip
+            PHOTO_MANAGER_V2.3_BETA10_R11_Windows.zip.sha256
           if-no-files-found: error
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/develop/v2.3-clean' && github.event_name == 'push' && contains(github.event.head_commit.message, '[publish-v2.3-beta.10]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: PHOTO_MANAGER_BETA10_R11_RELEASE
+      - name: Publish the verified Beta 10 Windows prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ZIP: PHOTO_MANAGER_V2.3_BETA10_R11_Windows.zip
+        run: |
+          set -euo pipefail
+          sha256sum --check "$RELEASE_ZIP.sha256"
+          tag=v2.3-beta.10
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite"
+            exit 1
+          fi
+          gh release create "$tag" "$RELEASE_ZIP" "$RELEASE_ZIP.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "PHOTO_MANAGER V2.3 Beta 10" \
+            --notes "Windows x64 Beta 10 R11. Download the Windows ZIP, extract the full folder, and run PHOTO_MANAGER.exe. No Python is required. Test with copies of your photos; independent QA is separate."
+          mkdir unsigned-download
+          cd unsigned-download
+          public="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
+          curl --fail --silent --show-error --location --retry 4 --retry-all-errors --output "$RELEASE_ZIP" "$public/$RELEASE_ZIP"
+          curl --fail --silent --show-error --location --retry 4 --retry-all-errors --output "$RELEASE_ZIP.sha256" "$public/$RELEASE_ZIP.sha256"
+          sha256sum --check "$RELEASE_ZIP.sha256"
