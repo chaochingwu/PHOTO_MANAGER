@@ -3,7 +3,7 @@ on:
   push:
     branches: ['develop/v2.3-clean']
     paths:
-      - 'v23/beta/PHOTO_MANAGER_R12_UI_SOURCE.zip'
+      - 'v23/beta/PHOTO_MANAGER_R13_RENAME_SOURCE.zip'
       - '.github/workflows/v23-windows-beta.yml'
   workflow_dispatch:
 permissions:
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PHOTO_MANAGER_V2.3_BETA10_R12_Windows.zip
+      RELEASE_ZIP: PHOTO_MANAGER_V2.3_BETA10_R13_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,34 +24,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify and extract exact R12 source
+      - name: Verify and extract exact R13 source
         shell: pwsh
         run: |
-          $source = 'v23/beta/PHOTO_MANAGER_R12_UI_SOURCE.zip'
+          $source = 'v23/beta/PHOTO_MANAGER_R13_RENAME_SOURCE.zip'
           $actual = (git hash-object $source).Trim()
-          if ($actual -ne '37374b7e55699ac30c2fee4aaa47b15339e3cc05') { throw "Unexpected source Git blob: $actual" }
+          if ($actual -ne 'bd9d7d7232c6a8810e356b869fbf2119729b358b') { throw "Unexpected source Git blob: $actual" }
           python -m zipfile -t $source
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Expand-Archive -LiteralPath $source -DestinationPath candidate
-      - name: Apply audited R12 Windows path corrections
-        shell: pwsh
-        run: |
-          @'
-          from pathlib import Path
-          def replace(path, old, new):
-              p = Path(path)
-              s = p.read_text(encoding="utf-8")
-              assert s.count(old) == 1, (path, old)
-              p.write_text(s.replace(old, new), encoding="utf-8")
-          replace("candidate/v23/auto_dedup.py", "from organize import duplicate_groups, checked_file", "from organize import duplicate_groups, checked_file\nfrom takeout import reject_links")
-          replace("candidate/v23/auto_dedup.py", "preferred=Path(preferred).resolve()", "preferred=reject_links(preferred).resolve(strict=True)")
-          replace("candidate/v23/auto_dedup.py", "ordered=sorted(group,key=", "ordered=sorted({reject_links(p).resolve(strict=True) for p in group},key=")
-          replace("candidate/v23/test_auto_dedup.py", "root=Path(d); main=", "root=Path(d).resolve(); main=")
-          replace("candidate/v23/test_safe_move.py", "if a==c:raise OSError('test')", "if a.resolve()==c.resolve():raise OSError('test')")
-          replace("candidate/v23/test_safe_move.py", "self.assertTrue(self.a.exists());self.assertTrue(self.db.get_photo(self.a)['favorite'])", "self.assertTrue(self.a.exists());self.assertEqual(self.a.read_bytes(),b'photo');self.assertTrue(c.exists());self.assertFalse((self.dest/self.a.name).exists());self.assertFalse((self.dest/c.name).exists());self.assertTrue(self.db.get_photo(self.a)['favorite'])")
-          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/r12_fix.py" -Encoding utf8
-          python "$env:RUNNER_TEMP/r12_fix.py"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install dependencies
         run: python -m pip install -r candidate/requirements.txt "pyinstaller>=6.11,<7"
       - name: Prepare bundled CJK font
@@ -99,14 +80,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PHOTO_MANAGER_BETA10_R12_GUI
+          name: PHOTO_MANAGER_BETA10_R13_GUI
           path: gui-qa/**/*.png
           if-no-files-found: warn
       - name: Package and verify Windows ZIP
         shell: pwsh
         run: |
           @'
-          PHOTO_MANAGER V2.3 Beta 10 R12 (Windows x64)
+          PHOTO_MANAGER V2.3 Beta 10 R13 (Windows x64)
           Unzip the entire file. Open PHOTO_MANAGER/PHOTO_MANAGER.exe.
           Keep the complete PHOTO_MANAGER folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -118,14 +99,14 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PHOTO_MANAGER_BETA10_R12_RELEASE
+          name: PHOTO_MANAGER_BETA10_R13_RELEASE
           path: |
-            PHOTO_MANAGER_V2.3_BETA10_R12_Windows.zip
-            PHOTO_MANAGER_V2.3_BETA10_R12_Windows.zip.sha256
+            PHOTO_MANAGER_V2.3_BETA10_R13_Windows.zip
+            PHOTO_MANAGER_V2.3_BETA10_R13_Windows.zip.sha256
           if-no-files-found: error
   publish:
     needs: build
-    if: github.ref == 'refs/heads/develop/v2.3-clean' && github.event_name == 'push' && contains(github.event.head_commit.message, '[publish-v2.3-beta.10-r12]')
+    if: github.ref == 'refs/heads/develop/v2.3-clean' && github.event_name == 'push' && contains(github.event.head_commit.message, '[publish-v2.3-beta.10-r13]')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -133,24 +114,24 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: PHOTO_MANAGER_BETA10_R12_RELEASE
+          name: PHOTO_MANAGER_BETA10_R13_RELEASE
       - name: Publish the verified Beta 10 Windows prerelease
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_ZIP: PHOTO_MANAGER_V2.3_BETA10_R12_Windows.zip
+          RELEASE_ZIP: PHOTO_MANAGER_V2.3_BETA10_R13_Windows.zip
         run: |
           set -euo pipefail
           sha256sum --check "$RELEASE_ZIP.sha256"
-          tag=v2.3-beta.10-r12
+          tag=v2.3-beta.10-r13
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release already exists; refusing to overwrite"
             exit 1
           fi
           gh release create "$tag" "$RELEASE_ZIP" "$RELEASE_ZIP.sha256" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "PHOTO_MANAGER V2.3 Beta 10 R12" \
-            --notes "Windows x64 Beta 10 R12. Download the Windows ZIP, extract the full folder, and run PHOTO_MANAGER.exe. No Python is required. Test with copies of your photos; independent QA is separate."
+            --title "PHOTO_MANAGER V2.3 Beta 10 R13" \
+            --notes "Windows x64 Beta 10 R13. Batch rename only changes names in place; date filing is a separate action. Download the Windows ZIP, extract the full folder, and run PHOTO_MANAGER.exe. No Python is required. Test with copies of your photos; independent QA is separate."
           mkdir unsigned-download
           cd unsigned-download
           public="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
