@@ -33,6 +33,25 @@ jobs:
           python -m zipfile -t $source
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Expand-Archive -LiteralPath $source -DestinationPath candidate
+      - name: Apply audited R12 Windows path corrections
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          def replace(path, old, new):
+              p = Path(path)
+              s = p.read_text(encoding="utf-8")
+              assert s.count(old) == 1, (path, old)
+              p.write_text(s.replace(old, new), encoding="utf-8")
+          replace("candidate/v23/auto_dedup.py", "from organize import duplicate_groups, checked_file", "from organize import duplicate_groups, checked_file\nfrom takeout import reject_links")
+          replace("candidate/v23/auto_dedup.py", "preferred=Path(preferred).resolve()", "preferred=reject_links(preferred).resolve(strict=True)")
+          replace("candidate/v23/auto_dedup.py", "ordered=sorted(group,key=", "ordered=sorted({reject_links(p).resolve(strict=True) for p in group},key=")
+          replace("candidate/v23/test_auto_dedup.py", "root=Path(d); main=", "root=Path(d).resolve(); main=")
+          replace("candidate/v23/test_safe_move.py", "if a==c:raise OSError('test')", "if a.resolve()==c.resolve():raise OSError('test')")
+          replace("candidate/v23/test_safe_move.py", "self.assertTrue(self.a.exists());self.assertTrue(self.db.get_photo(self.a)['favorite'])", "self.assertTrue(self.a.exists());self.assertEqual(self.a.read_bytes(),b'photo');self.assertTrue(c.exists());self.assertFalse((self.dest/self.a.name).exists());self.assertFalse((self.dest/c.name).exists());self.assertTrue(self.db.get_photo(self.a)['favorite'])")
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/r12_fix.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/r12_fix.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install dependencies
         run: python -m pip install -r candidate/requirements.txt "pyinstaller>=6.11,<7"
       - name: Prepare bundled CJK font
