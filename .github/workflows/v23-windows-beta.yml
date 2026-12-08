@@ -1,9 +1,9 @@
 name: V2.3 Beta 10 Windows
 on:
   push:
-    branches: ['develop/v2.3-clean']
+    branches: ['develop/v2.3-r14-stability']
     paths:
-      - 'v23/beta/PHOTO_MANAGER_R13_RENAME_SOURCE.zip'
+      - 'v23/beta/PHOTO_MANAGER_R14_STABILITY_CANDIDATE.zip'
       - '.github/workflows/v23-windows-beta.yml'
   workflow_dispatch:
 permissions:
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PHOTO_MANAGER_V2.3_BETA10_R13_Windows.zip
+      RELEASE_ZIP: PHOTO_MANAGER_V2.3_BETA10_R14_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,12 +24,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify and extract exact R13 source
+      - name: Verify and extract exact R14 source
         shell: pwsh
         run: |
-          $source = 'v23/beta/PHOTO_MANAGER_R13_RENAME_SOURCE.zip'
+          $source = 'v23/beta/PHOTO_MANAGER_R14_STABILITY_CANDIDATE.zip'
           $actual = (git hash-object $source).Trim()
-          if ($actual -ne '23ab5fe2e1d5df77861ed37eca423c82fd413876') { throw "Unexpected source Git blob: $actual" }
+          if ($actual -ne '2fa4399dd7dd5b12991479b1e0647d406d5dacc8') { throw "Unexpected source Git blob: $actual" }
           python -m zipfile -t $source
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Expand-Archive -LiteralPath $source -DestinationPath candidate
@@ -80,14 +80,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PHOTO_MANAGER_BETA10_R13_GUI
+          name: PHOTO_MANAGER_BETA10_R14_GUI
           path: gui-qa/**/*.png
           if-no-files-found: warn
       - name: Package and verify Windows ZIP
         shell: pwsh
         run: |
           @'
-          PHOTO_MANAGER V2.3 Beta 10 R13 (Windows x64)
+          PHOTO_MANAGER V2.3 Beta 10 R14 (Windows x64)
           Unzip the entire file. Open PHOTO_MANAGER/PHOTO_MANAGER.exe.
           Keep the complete PHOTO_MANAGER folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -99,42 +99,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PHOTO_MANAGER_BETA10_R13_RELEASE
+          name: PHOTO_MANAGER_BETA10_R14_RELEASE
           path: |
-            PHOTO_MANAGER_V2.3_BETA10_R13_Windows.zip
-            PHOTO_MANAGER_V2.3_BETA10_R13_Windows.zip.sha256
+            PHOTO_MANAGER_V2.3_BETA10_R14_Windows.zip
+            PHOTO_MANAGER_V2.3_BETA10_R14_Windows.zip.sha256
           if-no-files-found: error
-  publish:
-    needs: build
-    if: github.ref == 'refs/heads/develop/v2.3-clean' && github.event_name == 'push' && contains(github.event.head_commit.message, '[publish-v2.3-beta.10-r13]')
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: PHOTO_MANAGER_BETA10_R13_RELEASE
-      - name: Publish the verified Beta 10 Windows prerelease
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_ZIP: PHOTO_MANAGER_V2.3_BETA10_R13_Windows.zip
-        run: |
-          set -euo pipefail
-          sha256sum --check "$RELEASE_ZIP.sha256"
-          tag=v2.3-beta.10-r13
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release already exists; refusing to overwrite"
-            exit 1
-          fi
-          gh release create "$tag" "$RELEASE_ZIP" "$RELEASE_ZIP.sha256" \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "PHOTO_MANAGER V2.3 Beta 10 R13" \
-            --notes "Windows x64 Beta 10 R13. Batch rename only changes names in place; date filing is a separate action. Download the Windows ZIP, extract the full folder, and run PHOTO_MANAGER.exe. No Python is required. Test with copies of your photos; independent QA is separate."
-          mkdir unsigned-download
-          cd unsigned-download
-          public="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
-          curl --fail --silent --show-error --location --retry 4 --retry-all-errors --output "$RELEASE_ZIP" "$public/$RELEASE_ZIP"
-          curl --fail --silent --show-error --location --retry 4 --retry-all-errors --output "$RELEASE_ZIP.sha256" "$public/$RELEASE_ZIP.sha256"
-          sha256sum --check "$RELEASE_ZIP.sha256"
