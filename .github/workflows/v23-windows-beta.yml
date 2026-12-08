@@ -29,7 +29,7 @@ jobs:
         run: |
           $source = 'v23/beta/PHOTO_MANAGER_R13_RENAME_SOURCE.zip'
           $actual = (git hash-object $source).Trim()
-          if ($actual -ne 'bd9d7d7232c6a8810e356b869fbf2119729b358b') { throw "Unexpected source Git blob: $actual" }
+          if ($actual -ne '23ab5fe2e1d5df77861ed37eca423c82fd413876') { throw "Unexpected source Git blob: $actual" }
           python -m zipfile -t $source
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Expand-Archive -LiteralPath $source -DestinationPath candidate
