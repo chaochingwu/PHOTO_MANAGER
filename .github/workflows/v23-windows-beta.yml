@@ -72,7 +72,7 @@ jobs:
           $env:LOCALAPPDATA = (New-Item -Type Directory "$env:RUNNER_TEMP/pm-exe-profile").FullName
           $env:PM_QA_OUTPUT = "$env:GITHUB_WORKSPACE/gui-qa/packaged"
           Copy-Item dist/PRISMORA "$root/PRISMORA" -Recurse
-          $exe = "$root/PRISMORA/PHOTO_MANAGER.exe"
+          $exe = "$root/PRISMORA/PRISMORA.exe"
           if (!(Test-Path -LiteralPath $exe)) { throw "EXE not found" }
           $p = Start-Process -FilePath $exe -WorkingDirectory "$root/PRISMORA" -ArgumentList "--smoke" -PassThru
           if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "Packaged EXE smoke timed out" }
