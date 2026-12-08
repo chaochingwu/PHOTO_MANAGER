@@ -3,7 +3,7 @@ on:
   push:
     branches: ['develop/v2.3-r14-patch01']
     paths:
-      - 'v23/beta/PRISMORA_V2.3_BETA10_R14_PATCH13_SOURCE.zip'
+      - 'v23/beta/PRISMORA_V2.3_BETA10_R14_PATCH14_SOURCE.zip'
       - '.github/workflows/v23-windows-beta.yml'
   workflow_dispatch:
 permissions:
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA10_R14_PATCH13_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA10_R14_PATCH14_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,12 +24,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify and extract exact R14 Patch13 source
+      - name: Verify and extract exact R14 Patch14 source
         shell: pwsh
         run: |
-          $source = 'v23/beta/PRISMORA_V2.3_BETA10_R14_PATCH13_SOURCE.zip'
+          $source = 'v23/beta/PRISMORA_V2.3_BETA10_R14_PATCH14_SOURCE.zip'
           $actual = (git hash-object $source).Trim()
-          if ($actual -ne 'd74867be2fc74e245d2545821a86221d01a7c581') { throw "Unexpected source Git blob: $actual" }
+          if ($actual -ne 'b14b01ad20513e0c032d70eb5433604107e7523e') { throw "Unexpected source Git blob: $actual" }
           python -m zipfile -t $source
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Expand-Archive -LiteralPath $source -DestinationPath candidate
@@ -82,14 +82,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA10_R14_PATCH13_GUI
+          name: PRISMORA_BETA10_R14_PATCH14_GUI
           path: gui-qa/**/*.png
           if-no-files-found: warn
       - name: Package and verify Windows ZIP
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 10 R14 Patch13 (Windows x64)
+          PRISMORA V2.3 Beta 10 R14 Patch14 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -101,8 +101,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA10_R14_PATCH13_RELEASE
+          name: PRISMORA_BETA10_R14_PATCH14_RELEASE
           path: |
-            PRISMORA_V2.3_BETA10_R14_PATCH13_Windows.zip
-            PRISMORA_V2.3_BETA10_R14_PATCH13_Windows.zip.sha256
+            PRISMORA_V2.3_BETA10_R14_PATCH14_Windows.zip
+            PRISMORA_V2.3_BETA10_R14_PATCH14_Windows.zip.sha256
           if-no-files-found: error
