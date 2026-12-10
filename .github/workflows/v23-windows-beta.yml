@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV12 QA Windows
+name: V2.3 Beta 11 RC2 DEV13 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV12_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV13_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -184,6 +184,188 @@ jobs:
           p.write_text(s,encoding="utf-8")
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev12_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev12_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV13 guarded folder move core and catalog regression
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p=Path("candidate/v23/folder_actions.py")
+          s=p.read_text(encoding="utf-8")
+          assert "def execute_folder_move(" not in s
+          # Reuse exactly the existing folder-name validation.
+          old="    if (not name.strip()"
+          start=s.index(old,s.index("def create_child("))
+          end=s.index("    target = reject_links(parent / name)",start)
+          validation=s[start:end]
+          s=s[:start]+"    validate_folder_name(name)\n"+s[end:]
+          marker="def create_child(parent, name, *, protected=()):"
+          assert s.count(marker)==1
+          s=s.replace(marker,"def validate_folder_name(name):\n"+validation+"\n\n"+marker)
+          extra=Path("candidate/v23/folder_move_dev13.py")
+          extra.write_text("""import os
+          from pathlib import Path
+          from dataclasses import dataclass
+          from folder_actions import checked_folder, validate_folder_name, _folder_identity
+          from organize import in_recovery
+          from takeout import reject_links
+
+          @dataclass(frozen=True)
+          class FolderMovePlan:
+              source: Path
+              parent: Path
+              target: Path
+              source_id: tuple
+              source_parent_id: tuple
+              parent_id: tuple
+
+          def plan_folder_move(source, parent, name=None, *, protected=()):
+              src=checked_folder(source,protected=protected)
+              dst=checked_folder(parent,protected=protected)
+              if src==src.parent or src==dst or src in dst.parents:
+                  raise ValueError('Root or recursive folder move prohibited')
+              if any(src in Path(raw).resolve().parents for raw in protected):
+                  raise ValueError('Source contains protected data')
+              name=src.name if name is None else name
+              validate_folder_name(name)
+              target=reject_links(dst/name)
+              if in_recovery(target):raise ValueError('Recovery directory prohibited')
+              for raw in protected:
+                  root=Path(raw).resolve()
+                  if target==root or root in target.parents or target in root.parents:
+                      raise ValueError('Protected target')
+              if any(x.name.casefold()==name.casefold() for x in dst.iterdir()):
+                  raise FileExistsError(str(target))
+              sid=_folder_identity(src)
+              pid=_folder_identity(dst)
+              if sid[0]!=pid[0]:raise ValueError('Cross-volume folder move not enabled')
+              return FolderMovePlan(src,dst,target,sid,_folder_identity(src.parent),pid)
+
+          def _guard_tree(root, cancel):
+              # Native move preserves file bytes and structure. Reject links
+              # and recovery subtrees rather than moving their hidden state.
+              pending=[root]
+              while pending:
+                  if cancel is not None and cancel.is_set():raise ValueError('Cancelled')
+                  with os.scandir(pending.pop()) as entries:
+                      for item in entries:
+                          if cancel is not None and cancel.is_set():raise ValueError('Cancelled')
+                          p=Path(item.path)
+                          reject_links(p)
+                          if in_recovery(p):raise ValueError('Source contains recovery data')
+                          if item.is_dir(follow_symlinks=False):pending.append(p)
+
+          def execute_folder_move(plan, db, *, protected=(), cancel=None, move=None):
+              if move is None:
+                  if os.name!='nt':raise RuntimeError('Native folder move requires Windows')
+                  move=os.rename  # Windows no-clobber; never use shutil.move or replace.
+              def check():
+                  if cancel is not None and cancel.is_set():raise ValueError('Cancelled')
+                  current=plan_folder_move(plan.source,plan.parent,plan.target.name,protected=protected)
+                  if current!=plan:raise ValueError('Folder identity changed')
+              check()
+              _guard_tree(plan.source,cancel)
+              moved=False
+              try:
+                  with db.transaction() as conn:
+                      # Match by path components, not LIKE (percent/underscore)
+                      # and retain photo_id, SHA, tags, rating and favorite.
+                      changes=[]
+                      for row in conn.execute('SELECT photo_id,file_path FROM photos'):
+                          if cancel is not None and cancel.is_set():raise ValueError('Cancelled')
+                          p=Path(row['file_path'])
+                          if p==plan.target or plan.target in p.parents:
+                              raise ValueError('Destination catalog entries already exist')
+                          if plan.source in p.parents:
+                              changes.append((str(plan.target/p.relative_to(plan.source)),row['photo_id']))
+                      check()
+                      move(plan.source,plan.target)
+                      moved=True
+                      if _folder_identity(plan.target)!=plan.source_id:
+                          raise ValueError('Moved directory identity changed')
+                      conn.executemany('UPDATE photos SET file_path=? WHERE photo_id=?',changes)
+              except Exception as exc:
+                  if moved:
+                      # Never overwrite a new source during compensation.
+                      try:
+                          reject_links(plan.target)
+                          if (_folder_identity(plan.target)!=plan.source_id or
+                              _folder_identity(plan.source.parent)!=plan.source_parent_id or
+                              _folder_identity(plan.parent)!=plan.parent_id or
+                              plan.source.exists() or plan.source.is_symlink()):
+                              raise ValueError('Rollback path identity changed')
+                          move(plan.target,plan.source)
+                      except Exception as rollback:
+                          raise RuntimeError('Folder move rollback failed; inspect both paths and catalog') from rollback
+                  raise
+              return plan.target
+          """,encoding="utf-8")
+          p.write_text(s,encoding="utf-8")
+          test=Path("candidate/v23/test_dev13_folder_move.py")
+          test.write_text("""import os, tempfile, unittest
+          from pathlib import Path
+          from threading import Event
+          from unittest.mock import patch
+          from catalog_db import CatalogDatabase
+          from folder_move_dev13 import plan_folder_move, execute_folder_move
+
+          @unittest.skipUnless(os.name=='nt','Windows native directory rename')
+          class FolderMoveTests(unittest.TestCase):
+              def setUp(self):
+                  tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+                  self.root=Path(tmp.name).resolve()
+                  self.src=self.root/'source_%';self.dst=self.root/'destination'
+                  self.src.mkdir();self.dst.mkdir();(self.src/'sub').mkdir();(self.src/'empty').mkdir()
+                  self.photo=self.src/'sub'/'photo.jpg';self.photo.write_bytes(b'original')
+                  self.db=CatalogDatabase(self.root/'catalog.sqlite');self.addCleanup(self.db.close)
+                  self.pid=self.db.register_photo(self.photo,sha256='test-hash',favorite=True,rating=4,tags=['trip'])
+              def test_rename_preserves_catalog_and_structure(self):
+                  plan=plan_folder_move(self.src,self.root,'renamed')
+                  with patch('builtins.open',side_effect=AssertionError('No photo content reads')):
+                      target=execute_folder_move(plan,self.db)
+                  new=target/'sub'/'photo.jpg'
+                  self.assertFalse(self.src.exists());self.assertTrue((target/'empty').is_dir())
+                  self.assertEqual(new.read_bytes(),b'original')
+                  rec=self.db.get_photo(new)
+                  self.assertEqual(rec['photo_id'],self.pid);self.assertEqual(rec['rating'],4)
+                  self.assertTrue(rec['favorite']);self.assertIn('trip',rec['tags'])
+                  self.assertIsNone(self.db.get_photo(self.photo))
+              def test_move_to_another_parent(self):
+                  plan=plan_folder_move(self.src,self.dst)
+                  target=execute_folder_move(plan,self.db)
+                  self.assertEqual(target,self.dst/self.src.name)
+                  self.assertEqual((target/'sub'/'photo.jpg').read_bytes(),b'original')
+              def test_collision_and_recursive(self):
+                  with self.assertRaises(ValueError):plan_folder_move(self.src,self.src/'sub')
+                  (self.dst/self.src.name).mkdir()
+                  with self.assertRaises(FileExistsError):plan_folder_move(self.src,self.dst)
+                  self.assertTrue(self.photo.exists())
+              def test_stale_catalog_destination(self):
+                  plan=plan_folder_move(self.src,self.dst)
+                  self.db.register_photo(plan.target/'stale.jpg',rating=5)
+                  with self.assertRaises(ValueError):execute_folder_move(plan,self.db)
+                  self.assertTrue(self.photo.exists());self.assertFalse(plan.target.exists())
+              def test_cancel_and_replaced_source(self):
+                  plan=plan_folder_move(self.src,self.dst);stop=Event();stop.set()
+                  with self.assertRaises(ValueError):execute_folder_move(plan,self.db,cancel=stop)
+                  self.src.rename(self.root/'old');self.src.mkdir()
+                  with self.assertRaises(ValueError):execute_folder_move(plan,self.db)
+                  self.assertFalse(plan.target.exists());self.assertTrue((self.root/'old'/'sub'/'photo.jpg').exists())
+              def test_transaction_failure_rolls_back_native_move(self):
+                  plan=plan_folder_move(self.src,self.dst)
+                  self.db.conn.execute("CREATE TRIGGER reject_path BEFORE UPDATE OF file_path ON photos BEGIN SELECT RAISE(ABORT, 'test'); END")
+                  with self.assertRaises(Exception):execute_folder_move(plan,self.db)
+                  self.assertTrue(self.photo.exists());self.assertFalse(plan.target.exists())
+                  self.assertEqual(self.db.get_photo(self.photo)['photo_id'],self.pid)
+              def test_recovery_subtree_rejected(self):
+                  plan=plan_folder_move(self.src,self.dst)
+                  (self.src/'.photo_manager_recovery').mkdir()
+                  with self.assertRaises(ValueError):execute_folder_move(plan,self.db)
+                  self.assertTrue(self.photo.exists());self.assertFalse(plan.target.exists())
+          """,encoding="utf-8")
+          for path in (p,extra,test):compile(path.read_text(encoding="utf-8"),str(path),'exec')
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev13_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev13_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
@@ -389,7 +571,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV12_GUI
+          name: PRISMORA_BETA11_RC2_DEV13_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -398,7 +580,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV12 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV13 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -410,8 +592,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV12_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV13_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV12_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV12_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV13_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV13_Windows.zip.sha256
           if-no-files-found: error
