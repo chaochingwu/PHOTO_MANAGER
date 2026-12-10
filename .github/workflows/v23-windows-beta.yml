@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV16 QA Windows
+name: V2.3 Beta 11 RC2 DEV17 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV16_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV17_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -604,7 +604,7 @@ jobs:
           a=s.index("    def copy_tree_folder(")
           b=s.index("    def folder_target(",a)
           region=s[a:b]
-          assert region.count("application/x-photo-manager-cut")==4
+          assert region.count("application/x-photo-manager-cut")==5, region.count("application/x-photo-manager-cut")
           region=region.replace("application/x-photo-manager-cut","application/x-photo-manager-folder-cut")
           old="        # Do not interpret a Windows Explorer move request as a copy."
           assert region.count(old)==1
@@ -891,7 +891,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV16_GUI
+          name: PRISMORA_BETA11_RC2_DEV17_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -900,7 +900,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV16 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV17 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -912,8 +912,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV16_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV17_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV16_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV16_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV17_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV17_Windows.zip.sha256
           if-no-files-found: error
