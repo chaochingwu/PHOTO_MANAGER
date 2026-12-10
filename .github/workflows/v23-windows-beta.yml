@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV14 QA Windows
+name: V2.3 Beta 11 RC2 DEV15 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV14_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV15_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -482,6 +482,112 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev13_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev13_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV15 folder rename cut paste and startup recovery UI
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p=Path("candidate/v23/main.py")
+          s=p.read_text(encoding="utf-8")
+          def once(old,new):
+              global s
+              assert s.count(old)==1, repr(old)
+              s=s.replace(old,new)
+          once("            if cut:return self.error('資料夾剪下尚未支援；請使用資料夾右鍵複製。')\n            index=self.tree.currentIndex()\n            if index.isValid():self.copy_tree_folder(Path(self.fs.filePath(index)))", "            index=self.tree.currentIndex()\n            if index.isValid():self.copy_tree_folder(Path(self.fs.filePath(index)),cut=cut)")
+          once("    def copy_tree_folder(self,path):","    def copy_tree_folder(self,path,cut=False):")
+          once("            mime=QMimeData();mime.setUrls([QUrl.fromLocalFile(str(p))]);QApplication.clipboard().setMimeData(mime)", """            mime=QMimeData();mime.setUrls([QUrl.fromLocalFile(str(p))])
+                      self.folder_cut_token=None
+                      if cut:
+                          import uuid
+                          from folder_actions import _folder_identity
+                          token=uuid.uuid4().hex.encode('ascii')
+                          self.folder_cut_token=(token,p,_folder_identity(p),_folder_identity(p.parent))
+                          mime.setData('application/x-photo-manager-cut',token)
+                      QApplication.clipboard().setMimeData(mime)""")
+          once("        if mime is None or mime.hasFormat('application/x-photo-manager-cut'):return None", """        if mime is None:return None
+                  if mime.hasFormat('application/x-photo-manager-cut'):
+                      token=getattr(self,'folder_cut_token',None)
+                      if token is None or bytes(mime.data('application/x-photo-manager-cut'))!=token[0]:return None
+                      from folder_actions import _folder_identity
+                      try:
+                          p=checked_folder(token[1],protected=(STATE,))
+                          urls=mime.urls()
+                          if len(urls)==1 and urls[0].isLocalFile() and Path(urls[0].toLocalFile())==p and _folder_identity(p)==token[2] and _folder_identity(p.parent)==token[3]:return p
+                      except Exception:pass
+                      return None""")
+          once("                (('複製',lambda:self.copy_tree_folder(path)),('貼上',lambda:self.paste_tree_folder(path))),", "                (('剪下',lambda:self.copy_tree_folder(path,cut=True)),('複製',lambda:self.copy_tree_folder(path)),('貼上',lambda:self.paste_tree_folder(path)),('重新命名…',lambda:self.rename_tree_folder(path))),")
+          once("            if src is None:raise ValueError('剪貼簿沒有可複製的單一資料夾')\n            plan=plan_folder_copy(src,dst,protected=(STATE,))", """            if src is None:raise ValueError('剪貼簿沒有可操作的單一資料夾')
+                      mime=QApplication.clipboard().mimeData()
+                      if mime.hasFormat('application/x-photo-manager-cut'):
+                          from folder_move_dev13 import plan_folder_move
+                          plan=plan_folder_move(src,dst,protected=(STATE,))
+                          token=self.folder_cut_token
+                          if plan.source_id!=token[2] or plan.source_parent_id!=token[3]:raise ValueError('剪下來源已變更')
+                          return self.run_folder_move(plan,token=token)
+                      plan=plan_folder_copy(src,dst,protected=(STATE,))""")
+          once("    def folder_target(self,path):", """    def rename_tree_folder(self,path):
+                  from folder_move_dev13 import plan_folder_move
+                  try:
+                      p=self.folder_target(path)
+                      name,ok=QInputDialog.getText(self,'重新命名資料夾','新資料夾名稱',text=p.name)
+                      if not ok or name==p.name:return
+                      plan=plan_folder_move(p,p.parent,name,protected=(STATE,))
+                  except Exception as exc:return self.error(exc)
+                  self.run_folder_move(plan)
+
+              def run_folder_move(self,plan,token=None):
+                  from folder_move_dev13 import execute_folder_move,_read_intent
+                  if self.busy or self.lock_manager.state.locked:return
+                  if QMessageBox.question(self,'移動／重新命名資料夾',f'來源：{plan.source}\\\\n目的：{plan.target}\\\\n同磁碟移動，保留索引，不覆寫。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+                  cancel=threading.Event();progress=[(0,0,None)]
+                  self.close_viewer()
+                  self.media_epoch+=1;self.detail_epoch+=1;self.selection_epoch+=1
+                  self.pending.clear();self.detail_pending=None;self.media_pool.clear();self.video_thumb.cancel()
+                  def work():
+                      if not self.media_pool.waitForDone(15000):raise OSError('影像讀取尚未停止，未移動資料夾')
+                      with CatalogDatabase(STATE/'catalog.sqlite') as db:
+                          return execute_folder_move(plan,db,protected=(STATE,),cancel=cancel)
+                  def finished(target):
+                      if token is not None and getattr(self,'folder_cut_token',None)==token:
+                          mime=QApplication.clipboard().mimeData()
+                          if mime is not None and bytes(mime.data('application/x-photo-manager-cut'))==token[0]:QApplication.clipboard().clear()
+                          self.folder_cut_token=None
+                      def remap(p):
+                          return target/p.relative_to(plan.source) if p==plan.source or plan.source in p.parents else p
+                      self.hist=[remap(Path(p)) for p in self.hist]
+                      self.open_folder(target)
+                  def failed():
+                      try:pending=_read_intent(self.db) is not None
+                      except Exception:pending=True
+                      if pending:
+                          self.setEnabled(False)
+                          QMessageBox.critical(self,'需要安全復原','資料夾操作尚未完成。程式將關閉；重新開啟時先核對及復原，請勿手動搬移來源或目的。')
+                          QTimer.singleShot(0,self.close)
+                  self._rename_work(work,finished,'資料夾移動中…',control=(cancel,progress),failed=failed)
+
+              def folder_target(self,path):""")
+          once("        if self.tree.hasFocus():return self.error('資料夾重新命名尚未支援。')","        if self.tree.hasFocus():\n            idx=self.tree.currentIndex()\n            if idx.isValid():self.rename_tree_folder(Path(self.fs.filePath(idx)))\n            return")
+          once("    w=Browser(lock_manager);w.show()", """    from PySide6.QtCore import QLockFile
+              from folder_move_dev13 import _read_intent,recover_folder_move
+              instance_lock=QLockFile(str(STATE/'prismora.instance.lock'))
+              instance_lock.setStaleLockTime(0)
+              if not instance_lock.tryLock(0):
+                  QMessageBox.warning(None,'PRISMORA','已有相同資料庫的程式執行中，請先關閉。')
+                  return 1
+              try:
+                  with CatalogDatabase(STATE/'catalog.sqlite') as db:
+                      if _read_intent(db) is not None:
+                          if QMessageBox.question(None,'資料夾安全復原','偵測到未完成的資料夾移動。核對來源與目的後復原至原始位置？拒絕將關閉程式。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return 1
+                          recover_folder_move(db,protected=(STATE,))
+              except Exception as exc:
+                  QMessageBox.critical(None,'安全復原停止',str(exc))
+                  return 1
+              w=Browser(lock_manager);w.show()""")
+          compile(s,str(p),'exec')
+          p.write_text(s,encoding="utf-8")
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev15_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev15_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -511,6 +617,58 @@ jobs:
           $env:LOCALAPPDATA = (New-Item -Type Directory "$env:RUNNER_TEMP/pm-source-profile").FullName
           $env:PM_QA_OUTPUT = "$env:GITHUB_WORKSPACE/gui-qa/source"
           python main.py --smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: DEV15 actual folder menu cut paste rename GUI gate
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = (New-Item -Type Directory "$env:RUNNER_TEMP/pm-dev15-profile").FullName
+          @'
+          import tempfile,time
+          from pathlib import Path
+          from unittest.mock import patch
+          from PySide6.QtWidgets import QApplication,QMessageBox,QInputDialog
+          from main import Browser
+          app=QApplication([])
+          w=Browser()
+          w.show()
+          def wait():
+              end=time.monotonic()+30
+              while w.busy and time.monotonic()<end:
+                  app.processEvents()
+                  time.sleep(.01)
+              assert not w.busy
+              app.processEvents()
+          with tempfile.TemporaryDirectory(prefix='prismora_dev15_') as tmp:
+              root=Path(tmp).resolve()
+              src=root/'source';src.mkdir()
+              dest=root/'destination';dest.mkdir()
+              photo=src/'photo.jpg';photo.write_bytes(b'qa only')
+              pid=w.db.register_photo(photo,rating=4,favorite=True,tags=['qa'])
+              menu=w.make_folder_context_menu(src)
+              actions={a.text():a for a in menu.actions()}
+              assert '剪下' in actions and '重新命名…' in actions
+              actions['剪下'].trigger()
+              assert w.folder_clipboard_source()==src
+              menu.deleteLater()
+              with patch.object(QMessageBox,'question',return_value=QMessageBox.StandardButton.Yes),patch.object(w,'error',side_effect=AssertionError):
+                  w.paste_tree_folder(dest)
+                  wait()
+                  moved=dest/'source'
+                  assert moved.is_dir() and not src.exists()
+                  assert w.db.get_photo(moved/'photo.jpg')['photo_id']==pid
+                  assert w.folder_clipboard_source() is None
+                  with patch.object(QInputDialog,'getText',return_value=('renamed',True)):
+                      w.rename_tree_folder(moved)
+                      wait()
+                  final=dest/'renamed'/'photo.jpg'
+                  assert final.read_bytes()==b'qa only'
+                  record=w.db.get_photo(final)
+                  assert record['photo_id']==pid and record['rating']==4 and record['favorite'] and 'qa' in record['tags']
+              print('DEV15 actual folder menu cut paste rename and catalog PASS',flush=True)
+              w.close()
+          '@ | Set-Content -LiteralPath candidate/v23/qa_dev15_folder_gui.py -Encoding utf8
+          python candidate/v23/qa_dev15_folder_gui.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Independent automated RC1 media and native recycle gate
         timeout-minutes: 25
@@ -686,7 +844,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV14_GUI
+          name: PRISMORA_BETA11_RC2_DEV15_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -695,7 +853,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV14 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV15 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -707,8 +865,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV14_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV15_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV14_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV14_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV15_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV15_Windows.zip.sha256
           if-no-files-found: error
