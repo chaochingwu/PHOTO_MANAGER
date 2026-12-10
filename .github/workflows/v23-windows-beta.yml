@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV07 Windows
+name: V2.3 Beta 11 RC2 DEV08 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -80,6 +80,67 @@ jobs:
       - name: Independent automated RC1 media and native recycle gate
         timeout-minutes: 25
         run: python candidate/qa/independent_release_qa.py
+      - name: RC2 100000 file scan and details model stress gate
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          @'
+          import json, os, sys, tempfile, time, tracemalloc
+          from pathlib import Path
+          from PIL import Image
+          from PySide6.QtWidgets import QApplication
+          from PySide6.QtCore import Qt
+          from library_scan import scan_files
+          from details_view import create_details, select_rows
+          app = QApplication.instance() or QApplication([])
+          count = 100000
+          with tempfile.TemporaryDirectory(prefix="prismora_100k_") as tmp:
+              root = Path(tmp)
+              seed = root / "seed.jpg"
+              Image.new("RGB", (32, 32), (30, 60, 90)).save(seed)
+              data = seed.read_bytes()
+              seed.unlink()
+              expected = set()
+              for folder in range(100):
+                  sub = root / f"album_{folder:03d}"
+                  sub.mkdir()
+                  for index in range(1000):
+                      p = sub / f"photo_{index:04d}.jpg"
+                      p.write_bytes(data)
+                      expected.add(p)
+              tracemalloc.start()
+              start = time.perf_counter()
+              stats = {}
+              paths = scan_files(root, True, stat_cache=stats)
+              scan_s = time.perf_counter() - start
+              assert len(paths) == count and set(paths) == expected
+              assert set(stats) == expected
+              assert all(size == len(data) for size, _ in stats.values())
+              table, model, proxy = create_details(None)
+              start = time.perf_counter()
+              model.reset_rows(paths, stats, clear_metadata=True)
+              proxy.sort(0, Qt.SortOrder.AscendingOrder)
+              app.processEvents()
+              detail_s = time.perf_counter() - start
+              assert proxy.rowCount() == count
+              select_rows(table, [0, 1, 2, count-1])
+              assert len(table.selectionModel().selectedRows()) == 4
+              select_rows(table, [])
+              assert not table.selectionModel().hasSelection()
+              _, peak = tracemalloc.get_traced_memory()
+              tracemalloc.stop()
+              assert not model.metadata
+              report = dict(count=count, scan_seconds=scan_s, detail_sort_seconds=detail_s,
+                            python_peak_mib=peak/1048576, fixture="100000 tiny generated JPEGs",
+                            limits="not full gallery, native RSS, physical USB, or real photo sizes")
+              print(json.dumps(report), flush=True)
+              out = Path(os.environ["GITHUB_WORKSPACE"]) / "gui-qa" / "stress100k.json"
+              out.parent.mkdir(parents=True, exist_ok=True)
+              out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+              table.close()
+          '@ | Set-Content -LiteralPath candidate/v23/qa_stress100k.py -Encoding utf8
+          python candidate/v23/qa_stress100k.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build Windows executable
         run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name PRISMORA --icon candidate/v23/assets/app.ico --add-data "candidate/v23/assets;assets" --collect-all pillow_heif --hidden-import send2trash.win.modern candidate/v23/main.py
       - name: Smoke test packaged EXE from an isolated copy
@@ -100,7 +161,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: PRISMORA_BETA11_RC2_DEV07_GUI
-          path: gui-qa/**/*.png
+          path: |
+            gui-qa/**/*.png
+            gui-qa/stress100k.json
           if-no-files-found: warn
       - name: Package and verify Windows ZIP
         shell: pwsh
