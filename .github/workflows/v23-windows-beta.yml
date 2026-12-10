@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV15 QA Windows
+name: V2.3 Beta 11 RC2 DEV16 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV15_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV16_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -588,6 +588,36 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev15_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev15_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV16 updated menu contract and folder clipboard isolation
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p=Path("candidate/v23/workflow_gui_qa.py")
+          s=p.read_text(encoding="utf-8")
+          old="assert set(actions)=={'開啟','新增子資料夾…','搜尋此資料夾…','在檔案總管開啟','複製路徑','複製','貼上','內容…'}"
+          new="assert set(actions)=={'開啟','新增子資料夾…','搜尋此資料夾…','在檔案總管開啟','複製路徑','剪下','複製','貼上','重新命名…','內容…'}"
+          assert s.count(old)==1
+          p.write_text(s.replace(old,new),encoding="utf-8")
+          p=Path("candidate/v23/main.py")
+          s=p.read_text(encoding="utf-8")
+          a=s.index("    def copy_tree_folder(")
+          b=s.index("    def folder_target(",a)
+          region=s[a:b]
+          assert region.count("application/x-photo-manager-cut")==4
+          region=region.replace("application/x-photo-manager-cut","application/x-photo-manager-folder-cut")
+          old="        # Do not interpret a Windows Explorer move request as a copy."
+          assert region.count(old)==1
+          region=region.replace(old,"        if mime.hasFormat('application/x-photo-manager-cut'):return None\n"+old)
+          s=s[:a]+region+s[b:]
+          old="        if len(paths)==1 and paths[0].is_dir():return self.paste_tree_folder(self.folder)"
+          assert s.count(old)==1
+          s=s.replace(old,"        if mime.hasFormat('application/x-photo-manager-folder-cut'):return self.paste_tree_folder(self.folder)\n"+old)
+          compile(s,str(p),'exec')
+          p.write_text(s,encoding="utf-8")
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev16_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev16_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -648,6 +678,23 @@ jobs:
               menu=w.make_folder_context_menu(src)
               actions={a.text():a for a in menu.actions()}
               assert '剪下' in actions and '重新命名…' in actions
+              actions['剪下'].trigger()
+              assert w.folder_clipboard_source()==src
+              from PySide6.QtCore import QMimeData,QUrl
+              mime=QMimeData();mime.setUrls([QUrl.fromLocalFile(str(src))])
+              mime.setData('application/x-photo-manager-folder-cut',b'forged')
+              QApplication.clipboard().setMimeData(mime)
+              assert w.folder_clipboard_source() is None
+              actions['剪下'].trigger()
+              assert w.folder_clipboard_source()==src
+              stale=root/'stale';stale.mkdir()
+              w.copy_tree_folder(stale,cut=True)
+              stale.rmdir();stale.write_bytes(b'replacement')
+              assert w.folder_clipboard_source() is None
+              errors=[]
+              with patch.object(w,'error',side_effect=errors.append):
+                  w.paste_tree_folder(dest)
+              assert errors and stale.read_bytes()==b'replacement'
               actions['剪下'].trigger()
               assert w.folder_clipboard_source()==src
               menu.deleteLater()
@@ -844,7 +891,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV15_GUI
+          name: PRISMORA_BETA11_RC2_DEV16_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -853,7 +900,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV15 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV16 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -865,8 +912,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV15_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV16_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV15_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV15_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV16_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV16_Windows.zip.sha256
           if-no-files-found: error
