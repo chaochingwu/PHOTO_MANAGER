@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV17 QA Windows
+name: V2.3 Beta 11 RC2 DEV18 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV17_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV18_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -618,6 +618,162 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev16_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev16_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV18 persistent common folders and transactional path remap
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          module=Path("candidate/v23/common_folders.py")
+          module.write_text("""from pathlib import Path
+          from folder_actions import checked_folder, _folder_identity
+
+          def ensure_table(conn):
+              conn.execute('CREATE TABLE IF NOT EXISTS common_folders (path TEXT PRIMARY KEY, device TEXT NOT NULL, inode TEXT NOT NULL)')
+
+          def identity(p):
+              return tuple(map(str,_folder_identity(p)))
+
+          def add_folder(db,path,*,protected=()):
+              p=checked_folder(path,protected=protected)
+              if any(p in Path(raw).resolve().parents for raw in protected):
+                  raise ValueError('不可加入含內部資料的資料夾')
+              device,inode=identity(p)
+              with db.transaction() as conn:
+                  ensure_table(conn)
+                  conn.execute('INSERT INTO common_folders(path,device,inode) VALUES(?,?,?) ON CONFLICT(path) DO UPDATE SET device=excluded.device,inode=excluded.inode',(str(p),device,inode))
+              return p
+
+          def list_folders(db):
+              ensure_table(db.conn)
+              return [row['path'] for row in db.conn.execute('SELECT path FROM common_folders ORDER BY path COLLATE NOCASE')]
+
+          def remove_folder(db,path):
+              with db.transaction() as conn:
+                  ensure_table(conn)
+                  return conn.execute('DELETE FROM common_folders WHERE path=?',(str(path),)).rowcount==1
+
+          def open_folder(db,path,*,protected=()):
+              ensure_table(db.conn)
+              row=db.conn.execute('SELECT device,inode FROM common_folders WHERE path=?',(str(path),)).fetchone()
+              if row is None:raise ValueError('此常用資料夾已移除')
+              p=checked_folder(path,protected=protected)
+              if identity(p)!=(row['device'],row['inode']):
+                  raise ValueError('資料夾已變更或磁碟已替換；請重新加入')
+              return p
+
+          def plan_remap(conn,source,target):
+              ensure_table(conn)
+              changes=[]
+              for row in conn.execute('SELECT path FROM common_folders'):
+                  p=Path(row['path'])
+                  if p==target or target in p.parents:
+                      raise ValueError('目的端存在常用資料夾紀錄，請先確認')
+                  if p==source or source in p.parents:
+                      changes.append((str(target/p.relative_to(source)),row['path']))
+              return changes
+
+          def apply_remap(conn,changes):
+              conn.executemany('UPDATE common_folders SET path=? WHERE path=?',changes)
+          """,encoding="utf-8")
+          p=Path("candidate/v23/folder_move_dev13.py")
+          s=p.read_text(encoding="utf-8")
+          old="                with db.transaction() as conn:\\n                    _lock_intent(conn,token)\\n                    changes=[]"
+          # The execute function is distinct from recovery; match the actual block.
+          old="        with db.transaction() as conn:\n            _lock_intent(conn,token)\n            changes=[]"
+          assert s.count(old)==1,repr(old)
+          s=s.replace(old,old+"\n            from common_folders import plan_remap,apply_remap\n            bookmarks=plan_remap(conn,plan.source,plan.target)")
+          old="            conn.executemany('UPDATE photos SET file_path=? WHERE photo_id=?',changes)"
+          assert s.count(old)==1
+          s=s.replace(old,old+"\n            apply_remap(conn,bookmarks)")
+          compile(s,str(p),'exec');p.write_text(s,encoding="utf-8")
+          p=Path("candidate/v23/main.py")
+          s=p.read_text(encoding="utf-8")
+          def once(old,new):
+              global s
+              assert s.count(old)==1,repr(old)
+              s=s.replace(old,new)
+          once("ll.addWidget(self.fav_button);self.folder_button", "ll.addWidget(self.fav_button);self.common_button=QPushButton('常用資料夾');self.common_button.clicked.connect(lambda:self.choose_common_folder());ll.addWidget(self.common_button);self.folder_button")
+          once("                (('內容…',lambda:self.folder_properties(path)),)]", "                (('加入常用資料夾',lambda:self.add_common_folder(path)),('常用資料夾…',lambda:self.choose_common_folder()),('移除常用資料夾…',lambda:self.choose_common_folder(remove=True))),\n                (('內容…',lambda:self.folder_properties(path)),)]")
+          once("    def folder_target(self,path):", """    def add_common_folder(self,path):
+                  from common_folders import add_folder
+                  try:
+                      p=self.folder_target(path)
+                      add_folder(self.db,p,protected=(STATE,))
+                      self.statusBar().showMessage(f'已加入常用資料夾：{p}',3000)
+                  except Exception as exc:self.error(exc)
+
+              def choose_common_folder(self,remove=False):
+                  from common_folders import list_folders,remove_folder,open_folder
+                  if self.busy or self.lock_manager.state.locked:return
+                  try:
+                      choices=list_folders(self.db)
+                      if not choices:
+                          self.statusBar().showMessage('尚無常用資料夾',3000)
+                          return
+                      title='移除常用資料夾紀錄' if remove else '開啟常用資料夾'
+                      path,ok=QInputDialog.getItem(self,title,'資料夾',choices,0,False)
+                      if not ok:return
+                      if remove:
+                          remove_folder(self.db,path)
+                          self.statusBar().showMessage('已移除捷徑，原始資料夾未變更',3000)
+                      else:self.open_folder(open_folder(self.db,path,protected=(STATE,)))
+                  except Exception as exc:self.error(exc)
+
+              def folder_target(self,path):""")
+          compile(s,str(p),'exec');p.write_text(s,encoding="utf-8")
+          p=Path("candidate/v23/workflow_gui_qa.py")
+          s=p.read_text(encoding="utf-8")
+          old="assert set(actions)=={'開啟','新增子資料夾…','搜尋此資料夾…','在檔案總管開啟','複製路徑','剪下','複製','貼上','重新命名…','內容…'}"
+          new="assert set(actions)=={'開啟','新增子資料夾…','搜尋此資料夾…','在檔案總管開啟','複製路徑','剪下','複製','貼上','重新命名…','加入常用資料夾','常用資料夾…','移除常用資料夾…','內容…'}"
+          assert s.count(old)==1
+          p.write_text(s.replace(old,new),encoding="utf-8")
+          test=Path("candidate/v23/test_dev18_common_folders.py")
+          test.write_text("""import os,tempfile,unittest
+          from pathlib import Path
+          from catalog_db import CatalogDatabase
+          from common_folders import add_folder,list_folders,remove_folder,open_folder
+          from folder_move_dev13 import plan_folder_move,execute_folder_move
+
+          class CommonFoldersTests(unittest.TestCase):
+              def setUp(self):
+                  tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+                  self.root=Path(tmp.name).resolve()
+                  self.src=self.root/'source';self.src.mkdir()
+                  self.sub=self.src/'child';self.sub.mkdir()
+                  self.dest=self.root/'dest';self.dest.mkdir()
+                  self.db=CatalogDatabase(self.root/'catalog.sqlite');self.addCleanup(self.db.close)
+              def test_persist_and_remove_shortcut_only(self):
+                  add_folder(self.db,self.sub);add_folder(self.db,self.sub)
+                  with CatalogDatabase(self.db.db_path) as another:
+                      self.assertEqual(list_folders(another),[str(self.sub)])
+                      self.assertEqual(open_folder(another,self.sub),self.sub)
+                      self.assertTrue(remove_folder(another,self.sub))
+                      self.assertEqual(list_folders(another),[])
+                  self.assertTrue(self.sub.is_dir())
+              def test_replaced_folder_rejected(self):
+                  add_folder(self.db,self.sub)
+                  self.sub.rename(self.src/'old-child');self.sub.mkdir()
+                  with self.assertRaises(ValueError):open_folder(self.db,self.sub)
+                  self.assertEqual(list_folders(self.db),[str(self.sub)])
+              @unittest.skipUnless(os.name=='nt','Windows native directory move')
+              def test_move_remaps_root_and_child(self):
+                  add_folder(self.db,self.src);add_folder(self.db,self.sub)
+                  target=execute_folder_move(plan_folder_move(self.src,self.dest),self.db)
+                  self.assertEqual(set(list_folders(self.db)),{str(target),str(target/'child')})
+                  self.assertEqual(open_folder(self.db,target/'child'),target/'child')
+              @unittest.skipUnless(os.name=='nt','Windows native directory move')
+              def test_bookmark_failure_rolls_back_filesystem_and_catalog(self):
+                  add_folder(self.db,self.sub)
+                  self.db.conn.execute("CREATE TRIGGER reject_bookmark BEFORE UPDATE OF path ON common_folders BEGIN SELECT RAISE(ABORT,'test'); END")
+                  plan=plan_folder_move(self.src,self.dest)
+                  with self.assertRaises(Exception):execute_folder_move(plan,self.db)
+                  self.assertTrue(self.sub.is_dir());self.assertFalse(plan.target.exists())
+                  self.assertEqual(list_folders(self.db),[str(self.sub)])
+          """,encoding="utf-8")
+          for path in (module,test,p):compile(path.read_text(encoding="utf-8"),str(path),'exec')
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev18_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev18_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -678,6 +834,13 @@ jobs:
               menu=w.make_folder_context_menu(src)
               actions={a.text():a for a in menu.actions()}
               assert '剪下' in actions and '重新命名…' in actions
+              assert '加入常用資料夾' in actions
+              from common_folders import list_folders,open_folder
+              actions['加入常用資料夾'].trigger()
+              assert list_folders(w.db)==[str(src)]
+              with patch.object(QInputDialog,'getItem',return_value=(str(src),True)):
+                  actions['常用資料夾…'].trigger()
+              assert w.folder==src
               actions['剪下'].trigger()
               assert w.folder_clipboard_source()==src
               from PySide6.QtCore import QMimeData,QUrl
@@ -712,6 +875,11 @@ jobs:
                   assert final.read_bytes()==b'qa only'
                   record=w.db.get_photo(final)
                   assert record['photo_id']==pid and record['rating']==4 and record['favorite'] and 'qa' in record['tags']
+                  assert list_folders(w.db)==[str(final.parent)]
+                  assert open_folder(w.db,final.parent)==final.parent
+                  with patch.object(QInputDialog,'getItem',return_value=(str(final.parent),True)):
+                      w.choose_common_folder(remove=True)
+                  assert not list_folders(w.db) and final.exists()
               print('DEV15 actual folder menu cut paste rename and catalog PASS',flush=True)
               w.close()
           '@ | Set-Content -LiteralPath candidate/v23/qa_dev15_folder_gui.py -Encoding utf8
@@ -891,7 +1059,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV17_GUI
+          name: PRISMORA_BETA11_RC2_DEV18_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -900,7 +1068,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV17 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV18 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -912,8 +1080,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV17_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV18_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV17_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV17_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV18_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV18_Windows.zip.sha256
           if-no-files-found: error
