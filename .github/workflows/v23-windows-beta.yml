@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV09 QA Windows
+name: V2.3 Beta 11 RC2 DEV10 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV07_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV10_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,6 +46,26 @@ jobs:
           p.write_text(s.replace(old,new).replace("model.index(end,last_col)","model.index(end,0)"),encoding="utf-8")
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev07_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev07_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV10 details sorting fast path
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p = Path("candidate/v23/details_view.py")
+          s = p.read_text(encoding="utf-8")
+          def replace_once(old, new):
+              global s
+              assert s.count(old) == 1, repr(old)
+              s = s.replace(old, new)
+          replace_once("self.names=[];self.exts=[]", "self.names=[];self.exts=[];self.name_keys=[];self.path_keys=[]")
+          replace_once("self.exts=[p.suffix.upper().lstrip('.') for p in parsed]", "self.exts=[p.suffix.upper().lstrip('.') for p in parsed];self.name_keys=[n.casefold() for n in self.names];self.path_keys=[str(p).casefold() for p in self.paths]")
+          replace_once("        p=self.paths[row];m=self.metadata.get(p,{});size,mtime=self.stats.get(p,(-1,-1))", "        if col==0:return self.name_keys[row]\n        if col==1:return self.exts[row]\n        p=self.paths[row]\n        if col==2:return self.stats.get(p,(-1,-1))[0]\n        if col==4:return self.stats.get(p,(-1,-1))[1]\n        m=self.metadata.get(p,{})")
+          replace_once("        return (self.names[row].casefold(),self.exts[row],size,date,mtime,(w or 0)*(h or 0))[col]", "        return date if col==3 else (w or 0)*(h or 0)")
+          replace_once("        model=self.sourceModel();a=model.raw(left.row(),left.column());b=model.raw(right.row(),right.column())\n        return (a,model.paths[left.row()].casefold())<(b,model.paths[right.row()].casefold())", "        model=self.sourceModel();i=left.row();j=right.row();col=left.column()\n        if col==0:a,b=model.name_keys[i],model.name_keys[j]\n        else:a,b=model.raw(i,col),model.raw(j,col)\n        return a<b if a!=b else model.path_keys[i]<model.path_keys[j]")
+          p.write_text(s,encoding="utf-8")
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev10_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev10_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
@@ -123,6 +143,9 @@ jobs:
               app.processEvents()
               detail_s = time.perf_counter() - start
               assert proxy.rowCount() == count
+              order = [proxy.mapToSource(proxy.index(i,0)).row() for i in (0,1,99,100,count//2,count-2,count-1)]
+              keys = [(model.name_keys[i],model.path_keys[i]) for i in order]
+              assert keys == sorted(keys), 'name sorting order incorrect'
               assert model.raw(0, 2) == len(data), 'details cache lookup failed'
               assert model.raw(count-1, 2) == len(data), 'last row cache lookup failed'
               select_rows(table, [0, 1, 2, count-1])
@@ -162,7 +185,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV07_GUI
+          name: PRISMORA_BETA11_RC2_DEV10_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -171,7 +194,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV07 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV10 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -183,8 +206,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV07_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV10_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV07_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV07_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV10_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV10_Windows.zip.sha256
           if-no-files-found: error
