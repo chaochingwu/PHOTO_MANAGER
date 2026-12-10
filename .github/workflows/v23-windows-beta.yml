@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV10 QA Windows
+name: V2.3 Beta 11 RC2 DEV11 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV10_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV11_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -66,6 +66,89 @@ jobs:
           p.write_text(s,encoding="utf-8")
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev10_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev10_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV11 guarded recycle collision retry
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p = Path("candidate/v23/library_scan.py")
+          s = p.read_text(encoding="utf-8")
+          old = "            trash(str(p));done.append(p)"
+          new = """            try:
+                          trash(str(p))
+                      except OSError as exc:
+                          # Qt on Windows can report a recycle destination collision.
+                          # Retry once only if the same source and parent still exist.
+                          collision = (isinstance(exc, FileExistsError)
+                                       or getattr(exc, 'winerror', None) in (80, 183)
+                                       or str(exc).strip().casefold() == 'the file exists.')
+                          if not collision:
+                              raise
+                          if cancel is not None and cancel.wait(0.05):
+                              raise ValueError('已取消，未重試回收') from exc
+                          if cancel is None:
+                              import time
+                              time.sleep(0.05)
+                          if not same_parent(p):
+                              raise ValueError('來源資料夾失聯或已變更') from exc
+                          check_identity(p,identities[p])
+                          if cancel is not None and cancel.is_set():
+                              raise ValueError('已取消，未重試回收') from exc
+                          logging.warning('Retrying recycle collision once: %s',p)
+                          trash(str(p))
+                      done.append(p)"""
+          assert s.count(old)==1
+          out=s.replace(old,new)
+          compile(out,str(p),'exec')
+          p.write_text(out,encoding="utf-8")
+          test = Path("candidate/v23/test_dev11_recycle_collision.py")
+          test.write_text("""import tempfile, unittest
+          from pathlib import Path
+          from threading import Event
+          from library_scan import recycle_files
+
+          class RecycleCollisionTests(unittest.TestCase):
+              def test_retry_success(self):
+                  with tempfile.TemporaryDirectory() as d:
+                      p=Path(d)/'photo.jpg';p.write_bytes(b'original');calls=[]
+                      def trash(raw):
+                          calls.append(raw)
+                          if len(calls)==1:raise OSError('The file exists.')
+                          Path(raw).rename(p.with_suffix('.recycled'))
+                      done,err=recycle_files([p],trash)
+                      self.assertEqual(done,[p]);self.assertFalse(err)
+                      self.assertEqual(len(calls),2)
+                      self.assertEqual(p.with_suffix('.recycled').read_bytes(),b'original')
+              def test_persistent_collision_retains_original(self):
+                  with tempfile.TemporaryDirectory() as d:
+                      p=Path(d)/'photo.jpg';p.write_bytes(b'original');calls=[]
+                      def trash(raw):
+                          calls.append(raw);raise FileExistsError('collision')
+                      done,err=recycle_files([p],trash)
+                      self.assertFalse(done);self.assertEqual(len(err),1)
+                      self.assertEqual(len(calls),2);self.assertEqual(p.read_bytes(),b'original')
+              def test_changed_source_never_retried(self):
+                  with tempfile.TemporaryDirectory() as d:
+                      p=Path(d)/'photo.jpg';p.write_bytes(b'original');calls=[]
+                      def trash(raw):
+                          calls.append(raw);p.write_bytes(b'replaced-content')
+                          raise OSError('The file exists.')
+                      done,err=recycle_files([p],trash)
+                      self.assertFalse(done);self.assertEqual(len(err),1)
+                      self.assertEqual(len(calls),1);self.assertEqual(p.read_bytes(),b'replaced-content')
+              def test_cancel_never_retries(self):
+                  with tempfile.TemporaryDirectory() as d:
+                      p=Path(d)/'photo.jpg';p.write_bytes(b'original');calls=[];stop=Event()
+                      def trash(raw):
+                          calls.append(raw);stop.set();raise OSError('The file exists.')
+                      done,err=recycle_files([p],trash,cancel=stop)
+                      self.assertFalse(done);self.assertEqual(len(err),1)
+                      self.assertEqual(len(calls),1);self.assertEqual(p.read_bytes(),b'original')
+          """, encoding="utf-8")
+          compile(test.read_text(encoding="utf-8"),str(test),'exec')
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev11_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev11_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
@@ -185,7 +268,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV10_GUI
+          name: PRISMORA_BETA11_RC2_DEV11_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -194,7 +277,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV10 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV11 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -206,8 +289,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV10_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV11_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV10_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV10_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV11_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV11_Windows.zip.sha256
           if-no-files-found: error
