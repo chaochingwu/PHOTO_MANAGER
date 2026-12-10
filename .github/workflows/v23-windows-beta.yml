@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV08 QA Windows
+name: V2.3 Beta 11 RC2 DEV09 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -114,15 +114,17 @@ jobs:
               paths = scan_files(root, True, stat_cache=stats)
               scan_s = time.perf_counter() - start
               assert len(paths) == count and set(paths) == expected
-              assert set(stats) == expected
+              assert set(stats) == {str(p) for p in expected}, (len(stats), len(expected))
               assert all(size == len(data) for size, _ in stats.values())
               table, model, proxy = create_details(None)
               start = time.perf_counter()
-              model.reset_rows(paths, stats, clear_metadata=True)
+              model.reset_rows([str(p) for p in paths], stats, clear_metadata=True)
               proxy.sort(0, Qt.SortOrder.AscendingOrder)
               app.processEvents()
               detail_s = time.perf_counter() - start
               assert proxy.rowCount() == count
+              assert model.raw(0, 2) == len(data), 'details cache lookup failed'
+              assert model.raw(count-1, 2) == len(data), 'last row cache lookup failed'
               select_rows(table, [0, 1, 2, count-1])
               assert len(table.selectionModel().selectedRows()) == 4
               select_rows(table, [])
