@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV13 QA Windows
+name: V2.3 Beta 11 RC2 DEV14 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV13_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV14_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -185,7 +185,7 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev12_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev12_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Apply DEV13 guarded folder move core and catalog regression
+      - name: Apply DEV14 durable folder move intent and crash recovery
         shell: pwsh
         run: |
           @'
@@ -255,21 +255,101 @@ jobs:
                           if in_recovery(p):raise ValueError('Source contains recovery data')
                           if item.is_dir(follow_symlinks=False):pending.append(p)
 
+          def _journal_table(db):
+              db.conn.execute('CREATE TABLE IF NOT EXISTS folder_move_intent (singleton INTEGER PRIMARY KEY CHECK(singleton=1), token TEXT NOT NULL, payload TEXT NOT NULL)')
+
+          def _journal_payload(plan):
+              import json
+              return json.dumps(dict(source=str(plan.source),parent=str(plan.parent),
+                  target=str(plan.target),source_id=plan.source_id,
+                  source_parent_id=plan.source_parent_id,parent_id=plan.parent_id))
+
+          def _record_intent(plan,db):
+              import uuid
+              _journal_table(db)
+              token=uuid.uuid4().hex
+              with db.transaction() as conn:
+                  conn.execute('INSERT INTO folder_move_intent VALUES (1,?,?)',(token,_journal_payload(plan)))
+              return token
+
+          def _read_intent(db):
+              _journal_table(db)
+              return db.conn.execute('SELECT token,payload FROM folder_move_intent WHERE singleton=1').fetchone()
+
+          def _lock_intent(conn,token):
+              # Acquire SQLite write lock before any filesystem change.
+              if conn.execute('UPDATE folder_move_intent SET token=token WHERE token=?',(token,)).rowcount!=1:
+                  raise RuntimeError('Folder move intent no longer active')
+
+          def _identity_if_present(p):
+              try:p.lstat()
+              except FileNotFoundError:return None
+              p=reject_links(p)
+              if not p.is_dir():raise ValueError('Recovery path is not a directory')
+              return _folder_identity(p)
+
+          def recover_folder_move(db, *, protected=(), move=None, expected_token=None):
+              # Explicit recovery only. Never guess if either directory was replaced.
+              # A committed catalog move deletes its intent in the same transaction.
+              import json
+              if move is None:
+                  if os.name!='nt':raise RuntimeError('Native recovery requires Windows')
+                  move=os.rename
+              row=_read_intent(db)
+              if row is None:return False
+              token=row['token']
+              if expected_token is not None and expected_token!=token:
+                  raise RuntimeError('Different folder move intent')
+              raw=json.loads(row['payload'])
+              src,parent,target=map(Path,(raw['source'],raw['parent'],raw['target']))
+              identity=tuple(raw['source_id'])
+              with db.transaction() as conn:
+                  _lock_intent(conn,token)
+                  if (target.parent!=parent or src==src.parent or src==target or
+                      src in target.parents or target in src.parents):
+                      raise ValueError('Invalid recovery paths')
+                  validate_folder_name(target.name)
+                  for p in (src,target):
+                      if in_recovery(p):raise ValueError('Protected recovery path')
+                      for item in protected:
+                          root=Path(item).resolve()
+                          if p==root or p in root.parents or root in p.parents:
+                              raise ValueError('Protected recovery path')
+                  if (checked_folder(src.parent,protected=protected)!=src.parent or
+                      checked_folder(parent,protected=protected)!=parent or
+                      _folder_identity(src.parent)!=tuple(raw['source_parent_id']) or
+                      _folder_identity(parent)!=tuple(raw['parent_id'])):
+                      raise ValueError('Recovery parent identity changed')
+                  a,b=_identity_if_present(src),_identity_if_present(target)
+                  if a==identity and b is None:
+                      pass
+                  elif a is None and b==identity:
+                      # No overwrite, no content copy. If this process dies after
+                      # the reverse move, the next recovery sees original intact.
+                      move(target,src)
+                      if _identity_if_present(src)!=identity or _identity_if_present(target) is not None:
+                          raise ValueError('Recovery result ambiguous')
+                  else:
+                      raise ValueError('Recovery paths ambiguous; retain intent')
+                  conn.execute('DELETE FROM folder_move_intent WHERE token=?',(token,))
+              return True
+
           def execute_folder_move(plan, db, *, protected=(), cancel=None, move=None):
               if move is None:
                   if os.name!='nt':raise RuntimeError('Native folder move requires Windows')
-                  move=os.rename  # Windows no-clobber; never use shutil.move or replace.
+                  move=os.rename
               def check():
                   if cancel is not None and cancel.is_set():raise ValueError('Cancelled')
                   current=plan_folder_move(plan.source,plan.parent,plan.target.name,protected=protected)
                   if current!=plan:raise ValueError('Folder identity changed')
               check()
               _guard_tree(plan.source,cancel)
-              moved=False
+              # Durable intent precedes filesystem changes; another unfinished
+              # move blocks this operation until explicit recovery succeeds.
+              token=_record_intent(plan,db)
               try:
                   with db.transaction() as conn:
-                      # Match by path components, not LIKE (percent/underscore)
-                      # and retain photo_id, SHA, tags, rating and favorite.
+                      _lock_intent(conn,token)
                       changes=[]
                       for row in conn.execute('SELECT photo_id,file_path FROM photos'):
                           if cancel is not None and cancel.is_set():raise ValueError('Cancelled')
@@ -280,23 +360,17 @@ jobs:
                               changes.append((str(plan.target/p.relative_to(plan.source)),row['photo_id']))
                       check()
                       move(plan.source,plan.target)
-                      moved=True
-                      if _folder_identity(plan.target)!=plan.source_id:
+                      if _identity_if_present(plan.target)!=plan.source_id:
                           raise ValueError('Moved directory identity changed')
                       conn.executemany('UPDATE photos SET file_path=? WHERE photo_id=?',changes)
-              except Exception as exc:
-                  if moved:
-                      # Never overwrite a new source during compensation.
-                      try:
-                          reject_links(plan.target)
-                          if (_folder_identity(plan.target)!=plan.source_id or
-                              _folder_identity(plan.source.parent)!=plan.source_parent_id or
-                              _folder_identity(plan.parent)!=plan.parent_id or
-                              plan.source.exists() or plan.source.is_symlink()):
-                              raise ValueError('Rollback path identity changed')
-                          move(plan.target,plan.source)
-                      except Exception as rollback:
-                          raise RuntimeError('Folder move rollback failed; inspect both paths and catalog') from rollback
+                      conn.execute('DELETE FROM folder_move_intent WHERE token=?',(token,))
+              except Exception:
+                  # The SQLite context has rolled back. If an ambiguous state
+                  # prevents recovery, keep the intent and both paths intact.
+                  try:
+                      recover_folder_move(db,protected=protected,move=move,expected_token=token)
+                  except Exception as rollback:
+                      raise RuntimeError('Folder move recovery required; inspect both paths and catalog') from rollback
                   raise
               return plan.target
           """,encoding="utf-8")
@@ -362,6 +436,47 @@ jobs:
                   (self.src/'.photo_manager_recovery').mkdir()
                   with self.assertRaises(ValueError):execute_folder_move(plan,self.db)
                   self.assertTrue(self.photo.exists());self.assertFalse(plan.target.exists())
+              def test_intent_before_move_recovery(self):
+                  from folder_move_dev13 import _record_intent, _read_intent, recover_folder_move
+                  plan=plan_folder_move(self.src,self.dst)
+                  _record_intent(plan,self.db)
+                  self.assertTrue(recover_folder_move(self.db))
+                  self.assertIsNone(_read_intent(self.db))
+                  self.assertTrue(self.photo.exists())
+
+              def test_real_process_exit_after_rename(self):
+                  import subprocess,sys
+                  from folder_move_dev13 import _read_intent, recover_folder_move
+                  child="import os,sys; from catalog_db import CatalogDatabase; from folder_move_dev13 import plan_folder_move,execute_folder_move; db=CatalogDatabase(sys.argv[1]); plan=plan_folder_move(sys.argv[2],sys.argv[3]); exec('def crash(src,dst):\\\\n os.rename(src,dst)\\\\n os._exit(73)'); execute_folder_move(plan,db,move=crash)"
+                  plan=plan_folder_move(self.src,self.dst)
+                  result=subprocess.run([sys.executable,'-c',child,str(self.db.db_path),str(self.src),str(self.dst)],timeout=30)
+                  self.assertEqual(result.returncode,73)
+                  self.assertFalse(self.src.exists())
+                  self.assertTrue((plan.target/'sub'/'photo.jpg').exists())
+                  self.assertIsNotNone(_read_intent(self.db))
+                  self.assertEqual(self.db.get_photo(self.photo)['photo_id'],self.pid)
+                  self.assertTrue(recover_folder_move(self.db))
+                  self.assertTrue(self.photo.exists())
+                  self.assertEqual(self.photo.read_bytes(),b'original')
+                  self.assertFalse(plan.target.exists())
+                  self.assertIsNone(_read_intent(self.db))
+                  self.assertEqual(self.db.get_photo(self.photo)['rating'],4)
+
+              def test_ambiguous_paths_retain_intent(self):
+                  from folder_move_dev13 import _record_intent,_read_intent,recover_folder_move
+                  plan=plan_folder_move(self.src,self.dst)
+                  _record_intent(plan,self.db)
+                  plan.target.mkdir()
+                  with self.assertRaises(ValueError):recover_folder_move(self.db)
+                  self.assertTrue(self.photo.exists())
+                  self.assertTrue(plan.target.is_dir())
+                  self.assertIsNotNone(_read_intent(self.db))
+
+              def test_success_clears_intent(self):
+                  from folder_move_dev13 import _read_intent
+                  plan=plan_folder_move(self.src,self.dst)
+                  execute_folder_move(plan,self.db)
+                  self.assertIsNone(_read_intent(self.db))
           """,encoding="utf-8")
           for path in (p,extra,test):compile(path.read_text(encoding="utf-8"),str(path),'exec')
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev13_patch.py" -Encoding utf8
@@ -571,7 +686,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV13_GUI
+          name: PRISMORA_BETA11_RC2_DEV14_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -580,7 +695,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV13 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV14 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -592,8 +707,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV13_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV14_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV13_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV13_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV14_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV14_Windows.zip.sha256
           if-no-files-found: error
