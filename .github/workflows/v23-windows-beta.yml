@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV18 QA Windows
+name: V2.3 Beta 11 RC2 DEV19 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV18_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV19_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -774,6 +774,152 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev18_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev18_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV19 guarded native folder recycle
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p=Path("candidate/v23/folder_recycle.py")
+          p.write_text("""import os
+          from pathlib import Path
+          from dataclasses import dataclass
+          from folder_actions import checked_folder,_folder_identity
+          from folder_move_dev13 import _guard_tree,_read_intent
+          from common_folders import ensure_table
+          from recycle_backend import recycle_only
+
+          @dataclass(frozen=True)
+          class FolderRecyclePlan:
+              source: Path
+              source_id: tuple
+              parent_id: tuple
+
+          def plan_folder_recycle(source,*,protected=()):
+              src=checked_folder(source,protected=protected)
+              if src==src.parent or any(src in Path(x).resolve().parents for x in protected):
+                  raise ValueError('不可回收磁碟根目錄或包含受保護資料的資料夾')
+              return FolderRecyclePlan(src,_folder_identity(src),_folder_identity(src.parent))
+
+          def execute_folder_recycle(plan,db,*,protected=(),cancel=None,trash=None):
+              if os.name!='nt' and trash is None:raise OSError('僅支援 Windows 資源回收筒')
+              trash=recycle_only if trash is None else trash
+              def check():
+                  if cancel is not None and cancel.is_set():raise ValueError('已取消')
+                  if plan_folder_recycle(plan.source,protected=protected)!=plan:
+                      raise ValueError('來源資料夾已變更，未回收')
+              check()
+              _guard_tree(plan.source,cancel)
+              if _read_intent(db) is not None:raise ValueError('請先完成未結案的資料夾復原')
+              # Hold the catalog writer lock from the final catalog check until
+              # the single native recycle operation completes. Never erase rows.
+              ensure_table(db.conn)
+              with db.transaction() as conn:
+                  conn.execute('UPDATE common_folders SET path=path WHERE 0')
+                  for table,column in (('photos','file_path'),('common_folders','path')):
+                      for row in conn.execute(f'SELECT {column} FROM {table}'):
+                          p=Path(row[column])
+                          if plan.source==p or plan.source in p.parents:
+                              raise ValueError('含照片索引或常用捷徑；尚未支援可復原的索引封存，未回收')
+                          if cancel is not None and cancel.is_set():raise ValueError('已取消')
+                  check()
+                  trash(str(plan.source))
+                  # lstat distinguishes an absent path from inaccessible media.
+                  try:plan.source.lstat()
+                  except FileNotFoundError:pass
+                  else:raise OSError('來源仍存在，不能確認回收成功')
+              return plan.source
+          """,encoding="utf-8")
+          p=Path("candidate/v23/main.py")
+          s=p.read_text(encoding="utf-8")
+          def once(old,new):
+              global s
+              assert s.count(old)==1,repr(old)
+              s=s.replace(old,new)
+          once("        if self.tree.hasFocus():return self.error('資料夾回收尚未支援，未移除任何檔案。')","        if self.tree.hasFocus():\n            idx=self.tree.currentIndex()\n            if idx.isValid():self.recycle_tree_folder(Path(self.fs.filePath(idx)))\n            return")
+          once("('重新命名…',lambda:self.rename_tree_folder(path))),","('重新命名…',lambda:self.rename_tree_folder(path)),('移至資源回收筒…',lambda:self.recycle_tree_folder(path))),")
+          once("    def folder_target(self,path):", """    def recycle_tree_folder(self,path):
+                  from folder_recycle import plan_folder_recycle,execute_folder_recycle
+                  try:
+                      plan=plan_folder_recycle(self.folder_target(path),protected=(STATE,))
+                      if os.name!='nt':raise OSError('僅支援 Windows 資源回收筒')
+                  except Exception as exc:return self.error(exc)
+                  msg='將整個資料夾移至 Windows 資源回收筒？'+chr(10)+str(plan.source)+chr(10)+'含照片索引或常用捷徑的資料夾暫不支援。永不永久刪除。'
+                  if QMessageBox.question(self,'資料夾資源回收',msg,QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+                  cancel=threading.Event();progress=[(0,0,None)]
+                  self.close_viewer();self.selection_epoch+=1;self.media_epoch+=1;self.detail_epoch+=1
+                  self.pending.clear();self.detail_pending=None;self.media_pool.clear();self.video_thumb.cancel()
+                  def work():
+                      if not self.media_pool.waitForDone(15000):raise OSError('影像讀取尚未停止，未回收')
+                      with CatalogDatabase(STATE/'catalog.sqlite') as db:
+                          return execute_folder_recycle(plan,db,protected=(STATE,),cancel=cancel)
+                  def finished(source):
+                      self.hist=[p for p in self.hist if Path(p)!=source and source not in Path(p).parents]
+                      self.hidx=len(self.hist)-1
+                      self.open_folder(source.parent)
+                      self.statusBar().showMessage('已移至資源回收筒：'+str(source),8000)
+                  self._rename_work(work,finished,'正在回收資料夾…',control=(cancel,progress),failed=self.selection_changed)
+
+              def folder_target(self,path):""")
+          compile(s,str(p),'exec');p.write_text(s,encoding="utf-8")
+          p=Path("candidate/v23/workflow_gui_qa.py")
+          s=p.read_text(encoding="utf-8")
+          old="'重新命名…','加入常用資料夾'"
+          assert s.count(old)==1
+          p.write_text(s.replace(old,"'重新命名…','移至資源回收筒…','加入常用資料夾'"),encoding="utf-8")
+          p=Path("candidate/v23/test_dev19_folder_recycle.py")
+          p.write_text("""import os,tempfile,unittest
+          from pathlib import Path
+          from threading import Event
+          from catalog_db import CatalogDatabase
+          from common_folders import add_folder
+          from folder_recycle import plan_folder_recycle,execute_folder_recycle
+
+          class FolderRecycleTests(unittest.TestCase):
+              def setUp(self):
+                  tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+                  self.root=Path(tmp.name).resolve()
+                  self.src=self.root/'source';self.src.mkdir()
+                  (self.src/'empty').mkdir()
+                  self.photo=self.src/'p.jpg';self.photo.write_bytes(b'original')
+                  self.db=CatalogDatabase(self.root/'catalog.sqlite');self.addCleanup(self.db.close)
+                  self.plan=plan_folder_recycle(self.src)
+              def test_indexed_folder_blocked(self):
+                  self.db.register_photo(self.photo,rating=4,tags=['keep'])
+                  calls=[]
+                  with self.assertRaises(ValueError):execute_folder_recycle(self.plan,self.db,trash=calls.append)
+                  self.assertFalse(calls);self.assertEqual(self.photo.read_bytes(),b'original')
+                  self.assertEqual(self.db.get_photo(self.photo)['rating'],4)
+              def test_common_folder_blocked(self):
+                  add_folder(self.db,self.src/'empty')
+                  calls=[]
+                  with self.assertRaises(ValueError):execute_folder_recycle(self.plan,self.db,trash=calls.append)
+                  self.assertFalse(calls);self.assertTrue(self.photo.exists())
+              def test_cancel_and_replaced_source(self):
+                  cancel=Event();cancel.set();calls=[]
+                  with self.assertRaises(ValueError):execute_folder_recycle(self.plan,self.db,cancel=cancel,trash=calls.append)
+                  self.src.rename(self.root/'old');self.src.mkdir()
+                  with self.assertRaises(ValueError):execute_folder_recycle(self.plan,self.db,trash=calls.append)
+                  self.assertFalse(calls)
+              def test_native_error_retains_source_no_fallback(self):
+                  def fail(p):raise OSError('native recycle unavailable')
+                  with self.assertRaises(OSError):execute_folder_recycle(self.plan,self.db,trash=fail)
+                  self.assertEqual(self.photo.read_bytes(),b'original')
+              def test_protected_ancestor_and_recovery_tree(self):
+                  with self.assertRaises(ValueError):plan_folder_recycle(self.src,protected=(self.src/'empty',))
+                  (self.src/'.PHOTO_MANAGER_RECOVERY').mkdir()
+                  calls=[]
+                  with self.assertRaises(ValueError):execute_folder_recycle(self.plan,self.db,trash=calls.append)
+                  self.assertFalse(calls)
+              @unittest.skipUnless(os.name=='nt','Windows native recycle only')
+              def test_actual_native_folder_recycle(self):
+                  result=execute_folder_recycle(self.plan,self.db)
+                  self.assertEqual(result,self.src)
+                  self.assertFalse(self.src.exists())
+          """,encoding="utf-8")
+          compile(p.read_text(encoding="utf-8"),str(p),'exec')
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev19_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev19_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -880,6 +1026,15 @@ jobs:
                   with patch.object(QInputDialog,'getItem',return_value=(str(final.parent),True)):
                       w.choose_common_folder(remove=True)
                   assert not list_folders(w.db) and final.exists()
+                  unindexed=root/'recycle-me';unindexed.mkdir()
+                  (unindexed/'qa-only.jpg').write_bytes(b'generated QA')
+                  recycle_menu=w.make_folder_context_menu(unindexed)
+                  try:
+                      action=next(a for a in recycle_menu.actions() if a.text()=='移至資源回收筒…')
+                      action.trigger();wait()
+                      assert not unindexed.exists()
+                  finally:recycle_menu.deleteLater()
+                  assert final.exists() and w.db.get_photo(final)['photo_id']==pid
               print('DEV15 actual folder menu cut paste rename and catalog PASS',flush=True)
               w.close()
           '@ | Set-Content -LiteralPath candidate/v23/qa_dev15_folder_gui.py -Encoding utf8
@@ -1059,7 +1214,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV18_GUI
+          name: PRISMORA_BETA11_RC2_DEV19_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -1068,7 +1223,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV18 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV19 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -1080,8 +1235,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV18_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV19_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV18_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV18_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV19_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV19_Windows.zip.sha256
           if-no-files-found: error
