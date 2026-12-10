@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV19 QA Windows
+name: V2.3 Beta 11 RC2 DEV20 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV19_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV20_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -920,6 +920,201 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev19_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev19_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV20 reversible folder catalog archive core
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p=Path("candidate/v23/folder_catalog_archive.py")
+          p.write_text("""import hashlib,json,uuid
+          from pathlib import Path
+          from folder_actions import checked_folder,_folder_identity
+          from folder_recycle import plan_folder_recycle
+          from folder_move_dev13 import _guard_tree,_read_intent
+          from common_folders import ensure_table
+          from takeout import reject_links
+
+          def ensure_archive(conn):
+              conn.execute('CREATE TABLE IF NOT EXISTS folder_catalog_archive (token TEXT PRIMARY KEY,source TEXT NOT NULL,state TEXT NOT NULL,payload TEXT NOT NULL)')
+
+          def check_cancel(cancel):
+              if cancel is not None and cancel.is_set():raise ValueError('已取消')
+
+          def fingerprint(p,cancel=None):
+              p=reject_links(p)
+              if not p.is_file():raise ValueError('索引來源不存在：'+str(p))
+              def ident():
+                  st=p.stat()
+                  return [str(st.st_dev),str(st.st_ino),str(st.st_size),str(st.st_mtime_ns)]
+              before=ident();h=hashlib.sha256()
+              with p.open('rb') as stream:
+                  while True:
+                      check_cancel(cancel)
+                      data=stream.read(1048576)
+                      if not data:break
+                      h.update(data)
+              if ident()!=before:raise ValueError('檔案在驗證期間變更：'+str(p))
+              return [before,h.hexdigest()]
+
+          def under(root,p):
+              p=Path(p)
+              return p==root or root in p.parents
+
+          def prepare_archive(plan,db,*,protected=(),cancel=None):
+              # This core is not wired to UI until native recycle and restart
+              # reconciliation have passed their independent gates.
+              check_cancel(cancel)
+              if plan_folder_recycle(plan.source,protected=protected)!=plan:
+                  raise ValueError('來源身分已變更')
+              _guard_tree(plan.source,cancel)
+              if _read_intent(db) is not None:raise ValueError('未結案的資料夾移動')
+              token=uuid.uuid4().hex
+              with db.transaction() as conn:
+                  ensure_table(conn);ensure_archive(conn)
+                  conn.execute('UPDATE common_folders SET path=path WHERE 0')
+                  for row in conn.execute("SELECT source FROM folder_catalog_archive WHERE state='PREPARED'"):
+                      p=Path(row['source'])
+                      if under(p,plan.source) or under(plan.source,p):
+                          raise ValueError('已有未結案封存')
+                  records=[]
+                  for row in conn.execute('SELECT photo_id,file_path,sha256,favorite,rating,updated_at FROM photos'):
+                      check_cancel(cancel)
+                      if not under(plan.source,row['file_path']):continue
+                      record=dict(row);p=Path(record['file_path'])
+                      record['fingerprint']=fingerprint(p,cancel)
+                      record['tag_ids']=[r['tag_id'] for r in conn.execute('SELECT tag_id FROM photo_tags WHERE photo_id=? ORDER BY tag_id',(record['photo_id'],))]
+                      records.append(record)
+                  bookmarks=[dict(row) for row in conn.execute('SELECT path,device,inode FROM common_folders') if under(plan.source,row['path'])]
+                  for row in bookmarks:
+                      p=checked_folder(row['path'],protected=protected)
+                      if list(map(str,_folder_identity(p)))!=[row['device'],row['inode']]:
+                          raise ValueError('捷徑身分已變更')
+                  check_cancel(cancel)
+                  if plan_folder_recycle(plan.source,protected=protected)!=plan:raise ValueError('來源身分已變更')
+                  payload=dict(root_identity=list(map(str,plan.source_id)),parent_identity=list(map(str,plan.parent_id)),photos=records,bookmarks=bookmarks)
+                  # Durable copy and detachment of active index are atomic.
+                  # No file bytes are deleted or moved by this module.
+                  conn.execute('INSERT INTO folder_catalog_archive VALUES(?,?,?,?)',(token,str(plan.source),'PREPARED',json.dumps(payload,ensure_ascii=False)))
+                  conn.executemany('DELETE FROM photos WHERE photo_id=?',[(r['photo_id'],) for r in records])
+                  conn.executemany('DELETE FROM common_folders WHERE path=?',[(r['path'],) for r in bookmarks])
+              return token
+
+          def archive_record(db,token):
+              ensure_archive(db.conn)
+              row=db.conn.execute('SELECT * FROM folder_catalog_archive WHERE token=?',(token,)).fetchone()
+              if row is None:raise ValueError('封存不存在')
+              return dict(row)
+
+          def restore_archive(db,token,*,protected=(),cancel=None):
+              # Explicit restore, never by path alone. A Windows shell restore
+              # which changes identity will be rejected, not guessed.
+              with db.transaction() as conn:
+                  ensure_archive(conn);ensure_table(conn)
+                  conn.execute('UPDATE folder_catalog_archive SET state=state WHERE token=?',(token,))
+                  row=conn.execute('SELECT * FROM folder_catalog_archive WHERE token=?',(token,)).fetchone()
+                  if row is None or row['state'] not in ('PREPARED','RECYCLED'):
+                      raise ValueError('封存不存在或已還原')
+                  data=json.loads(row['payload'])
+                  root=checked_folder(row['source'],protected=protected)
+                  if list(map(str,_folder_identity(root)))!=data['root_identity'] or list(map(str,_folder_identity(root.parent)))!=data['parent_identity']:
+                      raise ValueError('資料夾身分不符，保留封存')
+                  _guard_tree(root,cancel)
+                  for rec in data['photos']:
+                      check_cancel(cancel)
+                      if not under(root,rec['file_path']) or fingerprint(Path(rec['file_path']),cancel)!=rec['fingerprint']:
+                          raise ValueError('照片內容或身分不符，保留封存')
+                      if conn.execute('SELECT 1 FROM photos WHERE photo_id=? OR file_path=?',(rec['photo_id'],rec['file_path'])).fetchone():
+                          raise ValueError('索引衝突，保留封存')
+                  for rec in data['bookmarks']:
+                      check_cancel(cancel)
+                      p=checked_folder(rec['path'],protected=protected)
+                      if not under(root,p) or list(map(str,_folder_identity(p)))!=[rec['device'],rec['inode']]:
+                          raise ValueError('捷徑身分不符')
+                      if conn.execute('SELECT 1 FROM common_folders WHERE path=?',(rec['path'],)).fetchone():raise ValueError('捷徑衝突')
+                  check_cancel(cancel)
+                  for rec in data['photos']:
+                      conn.execute('INSERT INTO photos(photo_id,file_path,sha256,favorite,rating,updated_at) VALUES(?,?,?,?,?,?)',tuple(rec[k] for k in ('photo_id','file_path','sha256','favorite','rating','updated_at')))
+                      conn.executemany('INSERT INTO photo_tags(photo_id,tag_id) VALUES(?,?)',[(rec['photo_id'],t) for t in rec['tag_ids']])
+                  conn.executemany('INSERT INTO common_folders(path,device,inode) VALUES(?,?,?)',[(r['path'],r['device'],r['inode']) for r in data['bookmarks']])
+                  # Preserve history, including payload, after restore.
+                  conn.execute("UPDATE folder_catalog_archive SET state='RESTORED' WHERE token=?",(token,))
+              return root
+          """,encoding="utf-8")
+          test=Path("candidate/v23/test_dev20_folder_catalog_archive.py")
+          test.write_text("""import json,tempfile,unittest
+          from pathlib import Path
+          from threading import Event
+          from catalog_db import CatalogDatabase
+          from common_folders import add_folder,list_folders
+          from folder_recycle import plan_folder_recycle
+          from folder_catalog_archive import prepare_archive,archive_record,restore_archive
+
+          class FolderArchiveTests(unittest.TestCase):
+              def setUp(self):
+                  tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+                  self.root=Path(tmp.name).resolve()
+                  self.src=self.root/'source';self.src.mkdir()
+                  self.photo=self.src/'p.jpg';self.photo.write_bytes(b'original')
+                  self.other=self.root/'other.jpg';self.other.write_bytes(b'unrelated')
+                  self.db=CatalogDatabase(self.root/'catalog.sqlite');self.addCleanup(self.db.close)
+                  self.pid=self.db.register_photo(self.photo,sha256='old-catalog-hash',favorite=True,rating=4,tags=['trip'])
+                  self.db.register_photo(self.other,rating=2)
+                  add_folder(self.db,self.src)
+                  self.plan=plan_folder_recycle(self.src)
+              def test_persist_archive_and_exact_restore(self):
+                  token=prepare_archive(self.plan,self.db)
+                  self.assertTrue(self.photo.exists())
+                  self.assertIsNone(self.db.get_photo(self.photo))
+                  self.assertEqual(self.db.get_photo(self.other)['rating'],2)
+                  self.assertFalse(list_folders(self.db))
+                  with CatalogDatabase(self.db.db_path) as reopened:
+                      row=archive_record(reopened,token)
+                      self.assertEqual(row['state'],'PREPARED')
+                      self.assertEqual(json.loads(row['payload'])['photos'][0]['photo_id'],self.pid)
+                      self.assertEqual(restore_archive(reopened,token),self.src)
+                      rec=reopened.get_photo(self.photo)
+                      self.assertEqual(rec['photo_id'],self.pid)
+                      self.assertEqual(rec['rating'],4);self.assertTrue(rec['favorite'])
+                      self.assertIn('trip',rec['tags']);self.assertEqual(rec['sha256'],'old-catalog-hash')
+                      self.assertEqual(list_folders(reopened),[str(self.src)])
+                      self.assertEqual(archive_record(reopened,token)['state'],'RESTORED')
+              def test_same_path_replacement_never_inherits_metadata(self):
+                  token=prepare_archive(self.plan,self.db)
+                  self.photo.rename(self.src/'old.jpg')
+                  self.photo.write_bytes(b'original')
+                  with self.assertRaises(ValueError):restore_archive(self.db,token)
+                  self.assertIsNone(self.db.get_photo(self.photo))
+                  self.assertEqual(archive_record(self.db,token)['state'],'PREPARED')
+              def test_changed_bytes_rejected(self):
+                  token=prepare_archive(self.plan,self.db)
+                  self.photo.write_bytes(b'changed')
+                  with self.assertRaises(ValueError):restore_archive(self.db,token)
+                  self.assertEqual(archive_record(self.db,token)['state'],'PREPARED')
+              def test_conflict_preserves_new_index_and_archive(self):
+                  token=prepare_archive(self.plan,self.db)
+                  self.db.register_photo(self.photo,rating=1,tags=['new'])
+                  with self.assertRaises(ValueError):restore_archive(self.db,token)
+                  self.assertEqual(self.db.get_photo(self.photo)['rating'],1)
+                  self.assertEqual(archive_record(self.db,token)['state'],'PREPARED')
+              def test_cancel_preserves_original(self):
+                  stop=Event();stop.set()
+                  with self.assertRaises(ValueError):prepare_archive(self.plan,self.db,cancel=stop)
+                  self.assertEqual(self.db.get_photo(self.photo)['photo_id'],self.pid)
+                  self.assertEqual(self.photo.read_bytes(),b'original')
+              def test_transaction_failure_preserves_active_index(self):
+                  self.db.conn.execute("CREATE TRIGGER reject_detach BEFORE DELETE ON photos BEGIN SELECT RAISE(ABORT,'test'); END")
+                  with self.assertRaises(Exception):prepare_archive(self.plan,self.db)
+                  self.assertEqual(self.db.get_photo(self.photo)['photo_id'],self.pid)
+                  self.assertEqual(list_folders(self.db),[str(self.src)])
+              def test_unfinished_archive_blocks_duplicate(self):
+                  token=prepare_archive(self.plan,self.db)
+                  with self.assertRaises(ValueError):prepare_archive(self.plan,self.db)
+                  self.assertEqual(archive_record(self.db,token)['state'],'PREPARED')
+          """,encoding="utf-8")
+          for path in (p,test):compile(path.read_text(encoding="utf-8"),str(path),'exec')
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev20_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev20_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -1214,7 +1409,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV19_GUI
+          name: PRISMORA_BETA11_RC2_DEV20_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -1223,7 +1418,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV19 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV20 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -1235,8 +1430,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV19_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV20_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV19_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV19_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV20_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV20_Windows.zip.sha256
           if-no-files-found: error
