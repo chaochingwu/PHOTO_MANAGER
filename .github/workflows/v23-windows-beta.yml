@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV06 Windows
+name: V2.3 Beta 11 RC2 DEV07 Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV06_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV07_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,7 +24,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify and extract exact Beta 11 RC2 DEV06 source
+      - name: Verify and extract immutable Beta 11 RC2 DEV06 base source
         shell: pwsh
         run: |
           $source = 'v23/beta/PRISMORA_V2.3_BETA11_RC2_DEV06_SOURCE.zip'
@@ -33,6 +33,20 @@ jobs:
           python -m zipfile -t $source
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Expand-Archive -LiteralPath $source -DestinationPath candidate
+      - name: Apply DEV07 Qt selection fix to verified base
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p = Path("candidate/v23/details_view.py")
+          s = p.read_text(encoding="utf-8")
+          old = "    # PySide6 QAbstractListModel requires an explicit parent for columnCount.\n    last_col=model.columnCount(root)-1\n    rows=sorted({r for r in rows if 0<=r<model.rowCount(root)}) if last_col>=0 else []"
+          new = "    # Column zero is sufficient: SelectionFlag.Rows expands to the whole row.\n    rows=sorted({r for r in rows if 0<=r<model.rowCount(root)})"
+          assert s.count(old) == 1 and s.count("model.index(end,last_col)") == 2
+          p.write_text(s.replace(old,new).replace("model.index(end,last_col)","model.index(end,0)"),encoding="utf-8")
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev07_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev07_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -85,14 +99,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV06_GUI
+          name: PRISMORA_BETA11_RC2_DEV07_GUI
           path: gui-qa/**/*.png
           if-no-files-found: warn
       - name: Package and verify Windows ZIP
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV06 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV07 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -104,8 +118,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV06_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV07_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV06_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV06_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV07_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV07_Windows.zip.sha256
           if-no-files-found: error
