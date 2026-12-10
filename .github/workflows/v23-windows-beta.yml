@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV11 QA Windows
+name: V2.3 Beta 11 RC2 DEV12 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV11_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV12_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -150,6 +150,41 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev11_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev11_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV12 bounded viewport thumbnail scheduling
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p=Path("candidate/v23/main.py")
+          s=p.read_text(encoding="utf-8")
+          def once(old,new):
+              global s
+              assert s.count(old)==1, repr(old)
+              s=s.replace(old,new)
+          once("class Gallery(QListWidget):\n    zoom=Signal(int)", """class Gallery(QListWidget):
+              zoom=Signal(int)
+              def visible_start(self, top):
+                  # Icon rows flow left to right. Single-column list mode also
+                  # has monotonic vertical coordinates. Other layouts fall back.
+                  if self.flow()!=QListWidget.Flow.LeftToRight and self.isWrapping():
+                      return 0
+                  lo,hi=0,self.count()
+                  while lo<hi:
+                      mid=(lo+hi)//2
+                      rect=self.visualItemRect(self.item(mid))
+                      if not rect.isValid():
+                          return 0
+                      if rect.bottom()<top:lo=mid+1
+                      else:hi=mid
+                  return lo""")
+          once("        for i in range(self.gallery.count()):\n            item=self.gallery.item(i); rect=self.gallery.visualItemRect(item)", "        from PySide6.QtCore import QPersistentModelIndex\n        for i in range(self.gallery.visible_start(vp.top()),self.gallery.count()):\n            if len(self.pending)>=8:break\n            item=self.gallery.item(i); rect=self.gallery.visualItemRect(item)")
+          once("            def finished(img,p=p,g=g,epoch=epoch):", "            persistent=QPersistentModelIndex(self.gallery.indexFromItem(item))\n            def finished(img,p=p,g=g,epoch=epoch,persistent=persistent):")
+          once("                for x in self.gallery.findItems(Path(p).name,Qt.MatchFlag.MatchExactly):\n                    if x.data(Qt.ItemDataRole.UserRole)==p:x.setIcon(icon)", "                if persistent.isValid():\n                    x=self.gallery.item(persistent.row())\n                    if x is not None and x.data(Qt.ItemDataRole.UserRole)==p:\n                        x.setIcon(icon);return\n                # A filter or rebuild may have invalidated the original index.\n                for x in self.gallery.findItems(Path(p).name,Qt.MatchFlag.MatchExactly):\n                    if x.data(Qt.ItemDataRole.UserRole)==p:x.setIcon(icon)")
+          compile(s,str(p),'exec')
+          p.write_text(s,encoding="utf-8")
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev12_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev12_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -184,7 +219,7 @@ jobs:
         timeout-minutes: 25
         run: python candidate/qa/independent_release_qa.py
       - name: RC2 100000 file scan and details model stress gate
-        timeout-minutes: 15
+        timeout-minutes: 22
         shell: pwsh
         run: |
           @'
@@ -246,6 +281,92 @@ jobs:
               out.parent.mkdir(parents=True, exist_ok=True)
               out.write_text(json.dumps(report, indent=2), encoding="utf-8")
               table.close()
+              # Paired measurement on the same host, with tracing disabled.
+              import types, zipfile, gc, statistics
+              from details_view import DetailModel, DetailSort
+              original=types.ModuleType("baseline_details")
+              with zipfile.ZipFile("v23/beta/PRISMORA_V2.3_BETA11_RC2_DEV06_SOURCE.zip") as base:
+                  exec(compile(base.read("v23/details_view.py"),"baseline_details.py","exec"), original.__dict__)
+              strings=[str(p) for p in paths]
+              def sort_trial(model_type, proxy_type):
+                  m=model_type()
+                  q=proxy_type()
+                  q.setSourceModel(m)
+                  q.setDynamicSortFilter(False)
+                  start=time.perf_counter()
+                  m.reset_rows(strings,stats,clear_metadata=True)
+                  q.sort(0,Qt.SortOrder.AscendingOrder)
+                  elapsed=time.perf_counter()-start
+                  assert q.rowCount()==count
+                  # Full sequence equivalence, outside the timed window.
+                  sequence=[q.mapToSource(q.index(i,0)).row() for i in range(count)]
+                  q.setSourceModel(None)
+                  return elapsed,sequence
+              expected_order=sorted(range(count),key=lambda i:(paths[i].name.casefold(),strings[i].casefold()))
+              paired={"base":[],"candidate":[]}
+              for label in ("base","candidate","candidate","base"):
+                  gc.collect()
+                  cls=(original.DetailModel,original.DetailSort) if label=="base" else (DetailModel,DetailSort)
+                  elapsed,sequence=sort_trial(*cls)
+                  assert sequence==expected_order, label
+                  paired[label].append(elapsed)
+              report["paired_sort_seconds"]=paired
+              report["paired_sort_medians"]={k:statistics.median(v) for k,v in paired.items()}
+              # Isolated actual Gallery widget, with real tiny-JPEG decoding of
+              # only scheduled visible items; no user catalogue or physical USB.
+              os.environ["LOCALAPPDATA"]=str(root/"qa_profile")
+              from main import Gallery, Browser, image_preview
+              from PySide6.QtWidgets import QListWidgetItem, QAbstractItemView
+              from PySide6.QtCore import QSize
+              from types import SimpleNamespace
+              class ProbeGallery(Gallery):
+                  rect_calls=0
+                  def visualItemRect(self,item):
+                      self.rect_calls+=1
+                      return super().visualItemRect(item)
+              gallery=ProbeGallery()
+              gallery.setViewMode(gallery.ViewMode.IconMode)
+              gallery.setResizeMode(gallery.ResizeMode.Adjust)
+              gallery.setMovement(gallery.Movement.Static)
+              gallery.setIconSize(QSize(128,128))
+              gallery.setGridSize(QSize(140,155))
+              gallery.resize(960,640)
+              gallery.setUpdatesEnabled(False)
+              start=time.perf_counter()
+              for p in paths:
+                  item=QListWidgetItem(p.name)
+                  item.setData(Qt.ItemDataRole.UserRole,str(p))
+                  gallery.addItem(item)
+              gallery.setUpdatesEnabled(True)
+              gallery.show()
+              app.processEvents()
+              report["gallery_build_seconds"]=time.perf_counter()-start
+              assert gallery.count()==count
+              jobs=[]
+              probe=SimpleNamespace(gallery=gallery,details_active=lambda:False,busy=False,renaming=False,
+                  pending=set(),thumbs={},generation=0,media_epoch=0,thumb_size=128,
+                  media_pool=None,cached_thumbnail=image_preview,
+                  work=lambda fn,done,fail,pool:jobs.append((fn,done)))
+              for row in (0,count//2,count-1):
+                  gallery.scrollToItem(gallery.item(row),QAbstractItemView.ScrollHint.PositionAtCenter)
+                  app.processEvents()
+                  gallery.rect_calls=0
+                  start=time.perf_counter()
+                  Browser.queue_thumbs(probe)
+                  elapsed=time.perf_counter()-start
+                  assert 0<len(jobs)<=4,(row,len(jobs))
+                  assert len(probe.pending)<=8
+                  assert gallery.rect_calls<500,(row,gallery.rect_calls)
+                  report.setdefault("gallery_viewports",[]).append(
+                      dict(row=row,queue_seconds=elapsed,rect_calls=gallery.rect_calls,queued=len(jobs)))
+                  for fn,done in jobs:
+                      done(fn())
+                  jobs.clear()
+                  assert not probe.pending
+              assert 0<len(probe.thumbs)<=12
+              gallery.close()
+              print(json.dumps(report),flush=True)
+              out.write_text(json.dumps(report,indent=2),encoding="utf-8")
           '@ | Set-Content -LiteralPath candidate/v23/qa_stress100k.py -Encoding utf8
           python candidate/v23/qa_stress100k.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -268,7 +389,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV11_GUI
+          name: PRISMORA_BETA11_RC2_DEV12_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -277,7 +398,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV11 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV12 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -289,8 +410,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV11_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV12_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV11_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV11_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV12_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV12_Windows.zip.sha256
           if-no-files-found: error
