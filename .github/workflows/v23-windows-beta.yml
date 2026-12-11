@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV29 QA Windows
+name: V2.3 Beta 11 RC2 DEV30 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV29_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV30_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1769,6 +1769,143 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev29_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev29_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV30 editor bounded history and no-clobber image export
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p=Path("candidate/v23/image_editor.py")
+          s=p.read_text(encoding="utf-8")
+          def once(old,new):
+              global s
+              assert s.count(old)==1,repr(old)
+              s=s.replace(old,new)
+          once("    def _snapshot(self) -> Dict[str, Any]:", """    HISTORY_LIMIT = 64
+              HISTORY_IMAGE_BYTES = 128 * 1024 * 1024
+
+              def _trim_history(self, stack):
+                  # PIL RGBA image bytes only; annotations and Qt render buffers
+                  # are separate. Keep the newest undo/redo even for huge images.
+                  while len(stack)>self.HISTORY_LIMIT:
+                      stack.pop(0)
+                  while len(stack)>1:
+                      images={id(row["base_image"]):row["base_image"] for row in stack}
+                      retained=sum(im.width*im.height*4 for im in images.values())
+                      if retained<=self.HISTORY_IMAGE_BYTES:break
+                      stack.pop(0)
+
+              def _snapshot(self) -> Dict[str, Any]:""")
+          once('            "base_image": self.base_image.copy(),','            "base_image": self.base_image,')
+          once('        self.base_image = snap["base_image"].copy()','        self.base_image = snap["base_image"]')
+          once("        self._undo_stack.append(self._snapshot())\n        self._redo_stack.clear()","        self._undo_stack.append(self._snapshot())\n        self._trim_history(self._undo_stack)\n        self._redo_stack.clear()")
+          once("        self._redo_stack.append(self._snapshot())\n        prev", "        self._redo_stack.append(self._snapshot())\n        self._trim_history(self._redo_stack)\n        prev")
+          once("        self._undo_stack.append(self._snapshot())\n        nxt", "        self._undo_stack.append(self._snapshot())\n        self._trim_history(self._undo_stack)\n        nxt")
+          # All editor transforms assign a new PIL image; floodfill is the
+          # only in-place base edit. Copy before changing pixels.
+          once("        ImageDraw.floodfill(self.base_image, (cx, cy), rgba, thresh=20)", "        updated=self.base_image.copy()\n        ImageDraw.floodfill(updated, (cx, cy), rgba, thresh=20)\n        self.base_image=updated")
+          once("        self.objects = [CanvasObject.from_dict(item) for item in data.get(\"objects\", [])]", """        self.objects = [CanvasObject.from_dict(item) for item in data.get("objects", [])]
+                  self.selected_id=None
+                  self._undo_stack.clear();self._redo_stack.clear()
+                  self._obj_counter=max((int(o.obj_id[4:]) for o in self.objects if o.obj_id.startswith('obj_') and o.obj_id[4:].isdigit()),default=0)""")
+          a=s.index("        out = Path(target_path)",s.index("    def export_image("))
+          b=s.index("        return out",a)+len("        return out")
+          s=s[:a]+"""        import os,tempfile
+                  from takeout import reject_links
+                  from organize import file_identity,native_move
+                  out=reject_links(Path(target_path))
+                  if self.source_path is not None and out.resolve()==self.source_path.resolve():
+                      out=out.with_name(f"{out.stem}_edited{out.suffix}")
+                  if out.exists() or out.is_symlink():raise FileExistsError(str(out))
+                  out.parent.mkdir(parents=True,exist_ok=True)
+                  rendered=self.render_image()
+                  ext=fmt.upper().lstrip(".")
+                  fd,raw=tempfile.mkstemp(prefix='.prismora_editor_',suffix='.tmp',dir=out.parent)
+                  tmp=Path(raw)
+                  try:
+                      with os.fdopen(fd,'wb') as stream:
+                          if ext in ('JPG','JPEG'):
+                              rendered.convert('RGB').save(stream,format='JPEG',quality=95)
+                          elif ext=='BMP':
+                              rendered.convert('RGB').save(stream,format='BMP')
+                          else:
+                              rendered.save(stream,format='PNG')
+                          stream.flush();os.fsync(stream.fileno())
+                      with Image.open(tmp) as check:check.verify()
+                      native_move(tmp,out,file_identity(tmp))
+                  finally:
+                      if tmp.exists():tmp.unlink()
+                  return out"""+s[b:]
+          compile(s,str(p),'exec');p.write_text(s,encoding="utf-8")
+          p=Path("candidate/v23/test_dev30_editor_history_export.py")
+          p.write_text("""import tempfile,unittest
+          from pathlib import Path
+          from unittest.mock import patch
+          from PIL import Image
+          from image_editor import ImageEditorEngine
+
+          class EditorHistoryExportTests(unittest.TestCase):
+              def test_annotations_share_base_and_history_bounded(self):
+                  e=ImageEditorEngine(400,300)
+                  base=e.base_image
+                  for i in range(90):e.add_object('rect',1,2,30,20)
+                  self.assertEqual(len(e._undo_stack),64)
+                  self.assertTrue(all(row['base_image'] is base for row in e._undo_stack))
+                  self.assertTrue(e.undo());self.assertEqual(len(e.objects),89)
+                  self.assertTrue(e.redo());self.assertEqual(len(e.objects),90)
+              def test_fill_copy_on_write_and_transform_undo_redo(self):
+                  e=ImageEditorEngine(40,30)
+                  old=e.base_image.tobytes()
+                  e.add_object('rect',2,2,8,8)
+                  e.flood_fill_canvas(0,0,'#ffffff')
+                  changed=e.base_image.tobytes()
+                  self.assertNotEqual(old,changed)
+                  self.assertTrue(e.undo());self.assertEqual(e.base_image.tobytes(),old)
+                  self.assertTrue(e.redo());self.assertEqual(e.base_image.tobytes(),changed)
+                  e.rotate_image(90)
+                  self.assertTrue(e.undo());self.assertEqual(e.base_image.tobytes(),changed)
+              def test_image_history_budget(self):
+                  e=ImageEditorEngine(40,30);e.HISTORY_IMAGE_BYTES=5000
+                  for _ in range(10):e.flip_image()
+                  self.assertEqual(len(e._undo_stack),1)
+                  self.assertTrue(e.undo())
+              def test_original_and_existing_output_preserved(self):
+                  with tempfile.TemporaryDirectory() as d:
+                      root=Path(d);original=root/'photo.png'
+                      Image.new('RGB',(20,20),'red').save(original)
+                      raw=original.read_bytes()
+                      e=ImageEditorEngine();e.load_image(original)
+                      saved=e.export_image(original)
+                      self.assertEqual(saved,root/'photo_edited.png')
+                      first=saved.read_bytes()
+                      with self.assertRaises(FileExistsError):e.export_image(original)
+                      self.assertEqual(original.read_bytes(),raw)
+                      self.assertEqual(saved.read_bytes(),first)
+                      self.assertFalse(list(root.glob('.prismora_editor_*')))
+              def test_late_collision_preserves_external_output(self):
+                  with tempfile.TemporaryDirectory() as d:
+                      root=Path(d);out=root/'target.png'
+                      e=ImageEditorEngine(20,20)
+                      from organize import native_move
+                      def race(src,dest,identity):
+                          dest.write_bytes(b'external')
+                          return native_move(src,dest,identity)
+                      with patch('organize.native_move',side_effect=race):
+                          with self.assertRaises(Exception):e.export_image(out)
+                      self.assertEqual(out.read_bytes(),b'external')
+                      self.assertFalse(list(root.glob('.prismora_editor_*')))
+              def test_project_load_resets_old_history_and_object_counter(self):
+                  with tempfile.TemporaryDirectory() as d:
+                      e=ImageEditorEngine(20,20);e.add_object('rect',1,1,3,3)
+                      p=e.save_project(Path(d)/'project.json')
+                      e.add_object('rect',2,2,3,3)
+                      e.load_project(p)
+                      self.assertFalse(e.undo())
+                      self.assertNotEqual(e.add_object('rect',3,3,3,3).obj_id,e.objects[0].obj_id)
+          """,encoding="utf-8")
+          compile(p.read_text(encoding="utf-8"),str(p),'exec')
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev30_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev30_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -2478,7 +2615,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV29_GUI
+          name: PRISMORA_BETA11_RC2_DEV30_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -2491,7 +2628,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV29 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV30 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -2503,8 +2640,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV29_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV30_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV29_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV29_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV30_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV30_Windows.zip.sha256
           if-no-files-found: error
