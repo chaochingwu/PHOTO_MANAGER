@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV25 QA Windows
+name: V2.3 Beta 11 RC2 DEV26 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV25_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV26_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1424,6 +1424,60 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev25_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev25_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV26 preserve bounded thumbnails across rename and gallery rebuild
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p=Path("candidate/v23/main.py")
+          s=p.read_text(encoding="utf-8")
+          def once(old,new):
+              global s
+              assert s.count(old)==1,repr(old)
+              s=s.replace(old,new)
+          once("term=self.search.text().casefold(); self.gallery.setUpdatesEnabled(False); self.gallery.clear(); self.thumbs.clear(); self.gallery.clear_thumbnail_refs()", """term=self.search.text().casefold()
+                  # A rename changes keys, not image content. Retain bounded
+                  # existing icons and rebind them to the new model indexes.
+                  cached=dict(list(self.thumbs.items())[-self.gallery.THUMB_LIMIT:])
+                  self.gallery.setUpdatesEnabled(False);self.gallery.clear()
+                  self.thumbs={};self.gallery.clear_thumbnail_refs()
+                  from PySide6.QtCore import QPersistentModelIndex""")
+          once("item.setToolTip(str(p)); icon=self.thumbs.get(str(p))\n            if icon:item.setIcon(icon)\n            elif p.suffix.lower() in VIDEO:item.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay))\n            self.gallery.addItem(item)", """item.setToolTip(str(p));icon=cached.get(str(p))
+                      self.gallery.addItem(item)
+                      if icon is not None:
+                          self.gallery.remember_thumbnail(str(p),icon,QPersistentModelIndex(self.gallery.indexFromItem(item)),self.thumbs)
+                      elif p.suffix.lower() in VIDEO:item.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay))""")
+          old="self.thumbs.clear(); self.pending.clear(); self.gallery.clear();self.file_stats={}"
+          once(old,"self.thumbs.clear(); self.pending.clear(); self.gallery.clear();self.gallery.clear_thumbnail_refs();self.file_stats={}")
+          old="self.thumbs.clear();self.pending.clear();self.gallery.clear();self.file_stats={}"
+          once(old,"self.thumbs.clear();self.pending.clear();self.gallery.clear();self.gallery.clear_thumbnail_refs();self.file_stats={}")
+          once("self.thumbs.pop(key,None);self.pending.discard(key);self.file_stats.pop(key,None)","self.thumbs.pop(key,None);getattr(self.gallery,'thumbnail_refs',{}).pop(key,None);self.pending.discard(key);self.file_stats.pop(key,None)")
+          once("            refs[path]=refs.pop(path)","            refs[path]=refs.pop(path)")
+          compile(s,str(p),'exec');p.write_text(s,encoding="utf-8")
+          p=Path("candidate/v23/rename_gui_qa.py")
+          s=p.read_text(encoding="utf-8")
+          old="    w.thumbs={str(p):icon for p in sources}\n    w.populate()"
+          assert s.count(old)==1
+          s=s.replace(old,old+"\n    cached_before=set(w.thumbs)\n    assert len(cached_before)==w.gallery.THUMB_LIMIT\n    assert set(w.gallery.thumbnail_refs)==cached_before")
+          old="    assert all(w.thumbs[str(p)].cacheKey()==icon.cacheKey() for p in expected)"
+          assert s.count(old)==1
+          s=s.replace(old,"""    retained={str(b) for a,b in zip(sources,expected) if str(a) in cached_before}
+              assert set(w.thumbs)==retained and set(w.gallery.thumbnail_refs)==retained
+              assert all(w.thumbs[p].cacheKey()==icon.cacheKey() for p in retained)
+              for i in range(w.gallery.count()):
+                  item=w.gallery.item(i);key=item.data(Qt.ItemDataRole.UserRole)
+                  assert (not item.icon().isNull())==(key in retained)
+                  if key in retained:assert item.icon().cacheKey()==icon.cacheKey()
+              # Rebuild under the same paths without a rescan or decode.
+              w.populate()
+              assert set(w.thumbs)==retained and set(w.gallery.thumbnail_refs)==retained
+              assert all(w.thumbs[p].cacheKey()==icon.cacheKey() for p in retained)""")
+          # The fixture still renames and verifies all 300 files, selection,
+          # bytes, metadata and worker responsiveness; only icon retention is bounded.
+          compile(s,str(p),'exec');p.write_text(s,encoding="utf-8")
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev26_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev26_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -1990,7 +2044,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV25_GUI
+          name: PRISMORA_BETA11_RC2_DEV26_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -2001,7 +2055,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV25 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV26 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -2013,8 +2067,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV25_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV26_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV25_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV25_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV26_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV26_Windows.zip.sha256
           if-no-files-found: error
