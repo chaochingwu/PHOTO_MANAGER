@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV21 QA Windows
+name: V2.3 Beta 11 RC2 DEV22 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV21_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV22_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1282,6 +1282,77 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev21_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev21_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV22 fail closed recovery guard and indexed folder GUI round trip
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p=Path("candidate/v23/main.py")
+          s=p.read_text(encoding="utf-8")
+          def once(old,new):
+              global s
+              assert s.count(old)==1,repr(old)
+              s=s.replace(old,new)
+          once("self._rename_work(work,finished,'正在回收資料夾…',control=(cancel,progress),failed=self.selection_changed)", "self._rename_work(work,finished,'正在回收資料夾…',control=(cancel,progress),failed=self.folder_recycle_failed)")
+          once("    def restore_folder_index(self):", """    def folder_recycle_failed(self):
+                  from indexed_folder_recycle import list_archives
+                  try:pending=list_archives(self.db,pending_only=True)
+                  except Exception:pending=True
+                  if not pending:
+                      self.selection_changed();return
+                  # _rename_work has ended. Disable all commands, then require
+                  # restart reconciliation before any more catalog/file writes.
+                  self.setEnabled(False)
+                  QMessageBox.critical(self,'索引安全保護','有未結案資料夾封存，請重新開啟程式完成核對。請勿手動覆寫來源。')
+                  QTimer.singleShot(0,self.close)
+
+              def restore_folder_index(self):""")
+          # Make the startup reconciliation guard independently testable and
+          # fail closed even for alternate Browser entry points.
+          once("    def __init__(self, lock_manager=None):\n        super().__init__(); self.lock_manager=lock_manager or PrivacyLockManager", """    def __init__(self, lock_manager=None):
+                  from indexed_folder_recycle import list_archives
+                  from folder_move_dev13 import _read_intent
+                  with CatalogDatabase(STATE/'catalog.sqlite') as probe:
+                      if _read_intent(probe) is not None or list_archives(probe,pending_only=True):
+                          raise RuntimeError('未結案資料夾操作，請先完成啟動復原')
+                  super().__init__(); self.lock_manager=lock_manager or PrivacyLockManager""")
+          compile(s,str(p),'exec');p.write_text(s,encoding="utf-8")
+          p=Path("candidate/v23/indexed_folder_recycle.py")
+          s=p.read_text(encoding="utf-8")
+          old="    token=prepare_archive(plan,db,protected=protected,cancel=cancel)"
+          assert s.count(old)==1
+          s=s.replace(old,"    if list_archives(db,pending_only=True):raise ValueError('請先核對未結案封存')\n"+old)
+          compile(s,str(p),'exec');p.write_text(s,encoding="utf-8")
+          p=Path("candidate/v23/test_dev22_pending_archive.py")
+          p.write_text("""import tempfile,unittest
+          from pathlib import Path
+          from catalog_db import CatalogDatabase
+          from folder_catalog_archive import prepare_archive,archive_record
+          from folder_recycle import plan_folder_recycle
+          from indexed_folder_recycle import recycle_indexed_folder,reconcile_archive
+
+          class PendingArchiveTests(unittest.TestCase):
+              def test_unresolved_archive_blocks_another_recycle(self):
+                  with tempfile.TemporaryDirectory() as d:
+                      root=Path(d).resolve()
+                      a=root/'a';b=root/'b';a.mkdir();b.mkdir()
+                      photo=a/'a.jpg';photo.write_bytes(b'a')
+                      other=b/'b.jpg';other.write_bytes(b'b')
+                      with CatalogDatabase(root/'catalog.sqlite') as db:
+                          db.register_photo(photo,rating=4)
+                          token=prepare_archive(plan_folder_recycle(a),db)
+                          calls=[]
+                          with self.assertRaises(ValueError):
+                              recycle_indexed_folder(plan_folder_recycle(b),db,trash=calls.append)
+                          self.assertEqual(calls,[]);self.assertTrue(other.exists())
+                          self.assertEqual(archive_record(db,token)['state'],'PREPARED')
+                          self.assertEqual(reconcile_archive(db,token),'RESTORED')
+                          self.assertEqual(db.get_photo(photo)['rating'],4)
+          """,encoding="utf-8")
+          compile(p.read_text(encoding="utf-8"),str(p),'exec')
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev22_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev22_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -1397,6 +1468,28 @@ jobs:
                       assert not unindexed.exists()
                   finally:recycle_menu.deleteLater()
                   assert final.exists() and w.db.get_photo(final)['photo_id']==pid
+                  # GUI round trip with simulated shell restore by same-volume
+                  # rename, plus actual native recycle in independent core gate.
+                  from indexed_folder_recycle import list_archives
+                  from common_folders import add_folder
+                  indexed=final.parent
+                  add_folder(w.db,indexed)
+                  staged=root/'staged-shell-restore'
+                  with patch('folder_recycle.recycle_only',side_effect=lambda p:Path(p).rename(staged)):
+                      w.recycle_tree_folder(indexed);wait()
+                  assert not indexed.exists() and staged.is_dir()
+                  assert w.db.get_photo(final) is None
+                  row=next(r for r in list_archives(w.db) if r['source']==str(indexed))
+                  assert row['state']=='RECYCLED'
+                  staged.rename(indexed)
+                  label=row['source']+' | '+row['state']+' | '+row['token']
+                  with patch.object(QInputDialog,'getItem',return_value=(label,True)):
+                      w.restore_folder_index();wait()
+                  record=w.db.get_photo(final)
+                  assert record['photo_id']==pid and record['rating']==4 and record['favorite'] and 'qa' in record['tags']
+                  assert list_folders(w.db)==[str(indexed)]
+                  assert not any(r['token']==row['token'] for r in list_archives(w.db))
+                  print('DEV22 indexed recycle / restore GUI simulated shell round trip PASS',flush=True)
               print('DEV15 actual folder menu cut paste rename and catalog PASS',flush=True)
               w.close()
           '@ | Set-Content -LiteralPath candidate/v23/qa_dev15_folder_gui.py -Encoding utf8
@@ -1576,7 +1669,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV21_GUI
+          name: PRISMORA_BETA11_RC2_DEV22_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -1585,7 +1678,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV21 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV22 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -1597,8 +1690,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV21_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV22_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV21_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV21_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV22_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV22_Windows.zip.sha256
           if-no-files-found: error
