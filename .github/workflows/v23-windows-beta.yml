@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV27 QA Windows
+name: V2.3 Beta 11 RC2 DEV28 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -11,12 +11,12 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 205
+    timeout-minutes: 220
     env:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV27_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV28_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1600,6 +1600,87 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev27_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev27_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV28 USB staging identity checks and bulk retry regression
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p=Path("candidate/v23/iphone_usb.py")
+          s=p.read_text(encoding="utf-8")
+          def once(old,new):
+              global s
+              assert s.count(old)==1,repr(old)
+              s=s.replace(old,new)
+          once("        total=sum(i.size for i in items)", """        def root_identity(folder):
+                      p=reject_links(folder);st=p.stat()
+                      if not p.is_dir():raise SafetyError('USB 暫存或目的資料夾已失聯')
+                      return st.st_dev,st.st_ino
+                  root_id=root_identity(root);dest_id=root_identity(dest)
+                  def check_roots():
+                      check_cancel()
+                      if root_identity(root)!=root_id or root_identity(dest)!=dest_id:
+                          raise SafetyError('USB 暫存或目的磁碟身分變更；停止匯入')
+                  # Validate the entire manifest before creating any staging directories.
+                  for i in items:
+                      check_cancel()
+                      if '/' in i.name or chr(92) in i.name or len(safe_relative(i.name).parts)!=1:
+                          raise SafetyError('裝置檔名不安全')
+                  total=sum(i.size for i in items)""")
+          once("        for index,i in enumerate(items):\n            check_cancel()", "        for index,i in enumerate(items):\n            check_roots()")
+          once("        marker=root/'.usb-progress'\n        if progress:", "        check_roots()\n        marker=root/'.usb-progress'\n        if progress:")
+          once("        check_cancel()\n        actual={str(r['id']):int(r['size']) for r in result}", "        check_roots()\n        actual={str(r['id']):int(r['size']) for r in result}")
+          once("        for n,(i,target) in enumerate(expected.values(),1):\n            check_cancel()", "        from organize import file_identity,check_identity\n        for n,(i,target) in enumerate(expected.values(),1):\n            check_roots()")
+          once("            hashes[target]=compute_sha256(target,cancel=cancel);check_cancel();paths.append(target);groups[target]=i.group", """            identity=file_identity(target)
+                      hashes[target]=compute_sha256(target,cancel=cancel)
+                      check_identity(target,identity);check_roots()
+                      paths.append(target);groups[target]=i.group""")
+          once("        check_cancel()\n        marker.unlink(missing_ok=True)", "        check_roots()\n        marker.unlink(missing_ok=True)")
+          compile(s,str(p),'exec');p.write_text(s,encoding="utf-8")
+          p=Path("candidate/v23/test_dev28_usb_stage_identity.py")
+          p.write_text("""import tempfile,unittest
+          from pathlib import Path
+          from iphone_usb import IPhoneUSB,Device,MediaItem
+          from safe_file_engine import SafetyError
+
+          class USBIdentityTests(unittest.TestCase):
+              def setUp(self):
+                  tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+                  self.root=Path(tmp.name).resolve()
+                  self.stage=self.root/'stage';self.dest=self.root/'dest'
+                  self.stage.mkdir();self.dest.mkdir()
+                  self.items=[MediaItem('1','IMG_01.jpg','DCIM',4)]
+                  self.device=Device('phone','iPhone')
+              def test_late_unsafe_name_creates_no_staging_entries(self):
+                  items=self.items+[MediaItem('2','../bad.jpg','DCIM',4)]
+                  calls=[]
+                  with self.assertRaises((SafetyError,ValueError)):
+                      IPhoneUSB(lambda *a,**k:calls.append(a)).stage(self.device,items,self.stage,self.dest)
+                  self.assertFalse(calls);self.assertFalse(list(self.stage.iterdir()))
+              def test_destination_replaced_during_transfer_fails_closed(self):
+                  def bridge(r,timeout=0):
+                      for item in r['items']:(Path(item['target'])/item['name']).write_bytes(b'data')
+                      self.dest.rename(self.root/'old-dest');self.dest.mkdir()
+                      return [{'id':'1','size':4}]
+                  with self.assertRaises(SafetyError):
+                      IPhoneUSB(bridge).stage(self.device,self.items,self.stage,self.dest)
+                  self.assertFalse(list(self.dest.iterdir()))
+                  self.assertEqual((self.stage/'0000000'/'IMG_01.jpg').read_bytes(),b'data')
+              def test_stage_replaced_during_transfer_never_unlinks_new_marker(self):
+                  def bridge(r,timeout=0):
+                      for item in r['items']:(Path(item['target'])/item['name']).write_bytes(b'data')
+                      self.stage.rename(self.root/'old-stage');self.stage.mkdir()
+                      (self.stage/'.usb-progress').write_text('replacement',encoding='utf-8')
+                      return [{'id':'1','size':4}]
+                  with self.assertRaises(SafetyError):
+                      IPhoneUSB(bridge).stage(self.device,self.items,self.stage,self.dest)
+                  self.assertEqual((self.stage/'.usb-progress').read_text(encoding='utf-8'),'replacement')
+                  self.assertTrue((self.root/'old-stage'/'0000000'/'IMG_01.jpg').exists())
+                  self.assertFalse(list(self.dest.iterdir()))
+          """,encoding="utf-8")
+          compile(p.read_text(encoding="utf-8"),str(p),'exec')
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev28_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev28_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -2032,6 +2113,88 @@ jobs:
           '@ | Set-Content -LiteralPath candidate/v23/qa_dev24_rename_move10k.py -Encoding utf8
           python candidate/v23/qa_dev24_rename_move10k.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: DEV28 5000 USB media interrupted publish and reimport gate
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          @'
+          import hashlib,json,tempfile,time
+          from pathlib import Path
+          from threading import Event
+          from iphone_usb import IPhoneUSB,Device,MediaItem,publish_staged_media
+          from import_export import ImportExportManager
+          from safe_file_engine import SafeFileEngine,SafetyError
+          out=Path('gui-qa/stress-usb5000.json')
+          out.parent.mkdir(parents=True,exist_ok=True)
+          report={'status':'RUNNING','fixture':'5000 simulated USB media, 2000 HEIC/MOV pairs and 1000 JPEGs','limits':'local mock bridge, not physical iPhone or Shell CopyHere throughput','phases':{}}
+          def record(name,**v):
+              report['phases'][name]=v;out.write_text(json.dumps(report,indent=2),encoding='utf-8')
+              print(name,json.dumps(v),flush=True)
+          def payload(id):return hashlib.sha256(id.encode()).digest()
+          class Bridge:
+              def __init__(self):self.cancel=Event()
+              def __call__(self,r,timeout=0):
+                  assert r['op']=='copy'
+                  rows=[]
+                  for i in r['items']:
+                      assert not self.cancel.is_set()
+                      (Path(i['target'])/i['name']).write_bytes(payload(i['id']))
+                      rows.append({'id':i['id'],'size':i['size']})
+                  return rows
+          try:
+              with tempfile.TemporaryDirectory(prefix='pm_usb5000_') as tmp:
+                  root=Path(tmp).resolve();dst=root/'destination';dst.mkdir()
+                  first=root/'stage1';second=root/'stage2';first.mkdir();second.mkdir()
+                  items=[]
+                  for i in range(2000):
+                      for ext in ('HEIC','MOV'):
+                          name=f'IMG_{i:05d}.{ext}';items.append(MediaItem(name,name,'DCIM/100APPLE',32))
+                  for i in range(2000,3000):
+                      name=f'IMG_{i:05d}.JPG';items.append(MediaItem(name,name,'DCIM/101APPLE',32))
+                  assert len(items)==5000
+                  device=Device('mock','iPhone simulation')
+                  engine=SafeFileEngine(root/'ops')
+                  manager=ImportExportManager(dst,engine,lambda p,i,d:p.name)
+                  def stage(folder):
+                      bridge=Bridge();return IPhoneUSB(bridge).stage(device,items,folder,dst,native_publish=True)
+                  t=time.perf_counter();paths,groups,hashes=stage(first)
+                  assert len(paths)==len(hashes)==5000
+                  record('first_stage',files=5000,seconds=time.perf_counter()-t)
+                  stop=Event()
+                  def cancel_after_group(phase,n,total,name):
+                      if phase=='安全匯入' and n>=1000:stop.set()
+                  t=time.perf_counter()
+                  try:publish_staged_media(manager,paths,groups,hashes,first,cancel=stop,progress=cancel_after_group)
+                  except SafetyError:
+                      assert stop.is_set()
+                  else:raise AssertionError('expected cancellation')
+                  published={p.name:p.read_bytes() for p in dst.iterdir() if p.is_file()}
+                  assert len(published)==1000
+                  assert sum(p.exists() for p in paths)==4000
+                  for name,content in published.items():
+                      assert content==payload(name)
+                      if name.endswith('.HEIC'):assert name[:-5]+'.MOV' in published
+                      if name.endswith('.MOV'):assert name[:-4]+'.HEIC' in published
+                  record('interrupted_publish',published=len(published),unpublished=4000,seconds=time.perf_counter()-t)
+                  t=time.perf_counter();paths2,groups2,hashes2=stage(second)
+                  record('retry_stage',files=len(paths2),seconds=time.perf_counter()-t)
+                  t=time.perf_counter()
+                  done,matched=publish_staged_media(manager,paths2,groups2,hashes2,second)
+                  assert len(done)==4000 and len(matched)==1000
+                  assert sum(p.exists() for p in paths2)==1000
+                  files={p.name:p.read_bytes() for p in dst.iterdir() if p.is_file()}
+                  expected={i.name:payload(i.id) for i in items}
+                  assert files==expected
+                  assert all(files[k]==v for k,v in published.items())
+                  record('retry_publish',published=len(done),skipped=len(matched),verified=len(files),seconds=time.perf_counter()-t)
+                  report['status']='PASS';out.write_text(json.dumps(report,indent=2),encoding='utf-8')
+          except BaseException as exc:
+              report['status']='FAIL';report['error']=repr(exc)
+              out.write_text(json.dumps(report,indent=2),encoding='utf-8')
+              raise
+          '@ | Set-Content -LiteralPath candidate/v23/qa_dev28_usb5000.py -Encoding utf8
+          python candidate/v23/qa_dev28_usb5000.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: DEV23 100000 photo backup dedup and native recycle gate
         timeout-minutes: 140
         shell: pwsh
@@ -2166,18 +2329,19 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV27_GUI
+          name: PRISMORA_BETA11_RC2_DEV28_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
             gui-qa/stress100k-operations.json
             gui-qa/stress10k-rename-move.json
+            gui-qa/stress-usb5000.json
           if-no-files-found: warn
       - name: Package and verify Windows ZIP
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV27 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV28 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -2189,8 +2353,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV27_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV28_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV27_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV27_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV28_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV28_Windows.zip.sha256
           if-no-files-found: error
