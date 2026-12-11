@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV26 QA Windows
+name: V2.3 Beta 11 RC2 DEV27 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV26_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV27_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1478,6 +1478,128 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev26_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev26_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV27 indexed USB import retry matching and cancellable large device scan
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p=Path("candidate/v23/import_export.py")
+          s=p.read_text(encoding="utf-8")
+          a=s.index("def find_existing_imports(")
+          b=s.index("def verify_existing_imports(",a)
+          s=s[:a]+"""def find_existing_imports(plan, root, *, cancel=None, progress=None):
+              # Lazy hash indexes are built once per requested size/extension.
+              # Keep traversal order, exact content comparison, and pair locality.
+              root=reject_links(root)
+              wanted={(a.size,a.dest.suffix.lower()) for a in plan}
+              candidates={};indexes={};matched={}
+              def check():
+                  if cancel is not None and cancel.is_set():raise SafetyError('匯入比對已取消')
+              def walk_error(exc):raise exc
+              for parent,dirs,files in os.walk(root,followlinks=False,onerror=walk_error):
+                  check()
+                  for name in dirs[:]:
+                      try:reject_links(Path(parent)/name)
+                      except SafetyError:dirs.remove(name)
+                  for name in files:
+                      check();p=Path(parent)/name
+                      try:reject_links(p)
+                      except SafetyError:continue
+                      if not p.is_file():continue
+                      key=(p.stat().st_size,p.suffix.lower())
+                      if key in wanted:candidates.setdefault(key,[]).append(p)
+              def index_for(action):
+                  key=(action.size,action.dest.suffix.lower())
+                  if key not in indexes:
+                      by_digest={};by_pair={}
+                      for p in candidates.get(key,()):
+                          check()
+                          digest=compute_sha256(p,cancel=cancel)
+                          check()
+                          by_digest.setdefault(digest,[]).append(p)
+                          by_pair.setdefault((digest,p.parent,p.stem.casefold()),p)
+                      indexes[key]=(by_digest,by_pair)
+                  return indexes[key]
+              done=0
+              for group in import_groups(plan):
+                  check();first=group[0]
+                  for p in index_for(first)[0].get(first.sha256,()):
+                      check();hits=[p]
+                      for action in group[1:]:
+                          check()
+                          q=index_for(action)[1].get((action.sha256,p.parent,p.stem.casefold()))
+                          if q is None:break
+                          hits.append(q)
+                      if len(hits)==len(group):
+                          matched.update((a.source,q) for a,q in zip(group,hits));break
+                  done+=len(group)
+                  if progress:progress('重複比對',done,len(plan),first.source.name)
+              check()
+              return matched
+
+
+          """+s[b:]
+          old="or compute_sha256(p)!=a.sha256:"
+          assert s.count(old)==1
+          s=s.replace(old,"or compute_sha256(p,cancel=cancel)!=a.sha256:")
+          compile(s,str(p),'exec');p.write_text(s,encoding="utf-8")
+          p=Path("candidate/v23/iphone_usb.py")
+          s=p.read_text(encoding="utf-8")
+          old="rows=self.bridge({'op':'scan','device':device.id},timeout=90)"
+          assert s.count(old)==1
+          s=s.replace(old,"# Large libraries may need longer than 90 seconds to enumerate.\\n        rows=self.bridge({'op':'scan','device':device.id},timeout=900)".replace("\\n","\n"))
+          compile(s,str(p),'exec');p.write_text(s,encoding="utf-8")
+          p=Path("candidate/v23/test_dev27_usb_matching.py")
+          p.write_text("""import hashlib,tempfile,threading,time,unittest
+          from pathlib import Path
+          from unittest.mock import patch
+          from import_export import ImportAction,find_existing_imports,verify_existing_imports
+          from safe_file_engine import compute_sha256,SafetyError
+          from iphone_usb import IPhoneUSB,Device
+
+          class USBMatchingTests(unittest.TestCase):
+              def test_5000_equal_size_candidates_exact_index_and_cancel(self):
+                  with tempfile.TemporaryDirectory() as tmp:
+                      root=Path(tmp).resolve();dst=root/'dest';dst.mkdir()
+                      stage=root/'stage';stage.mkdir()
+                      plan=[];expected={}
+                      def digest(data):return hashlib.sha256(data).hexdigest()
+                      for i in range(5000):
+                          data=i.to_bytes(8,'big')
+                          p=dst/f'old_{i:05d}.jpg';p.write_bytes(data)
+                          src=stage/f'new_{i:05d}.jpg'
+                          plan.append(ImportAction(src,dst/f'new_{i:05d}.jpg',digest(data),8,None))
+                          expected[src]=p
+                      for i in range(100):
+                          src=stage/f'missing_{i}.jpg'
+                          plan.append(ImportAction(src,dst/src.name,digest((i+6000).to_bytes(8,'big')),8,None))
+                      cancel=threading.Event();start=time.perf_counter()
+                      with patch('import_export.compute_sha256',wraps=compute_sha256) as hashed:
+                          actual=find_existing_imports(tuple(reversed(plan)),dst,cancel=cancel)
+                          self.assertEqual(actual,expected)
+                          self.assertEqual(hashed.call_count,5000)
+                          self.assertTrue(all(c.kwargs.get('cancel') is cancel for c in hashed.call_args_list))
+                      verify_existing_imports(plan,actual,dst,cancel)
+                      print('DEV27 USB retry 5000 equal-size candidates / 5100 actions verified',round(time.perf_counter()-start,3),'seconds',flush=True)
+                      def stop_hash(path,*,cancel=None):
+                          cancel.set();return compute_sha256(path,cancel=cancel)
+                      with patch('import_export.compute_sha256',side_effect=stop_hash):
+                          with self.assertRaises(SafetyError):find_existing_imports(plan,dst,cancel=cancel)
+                      self.assertEqual(len(list(dst.iterdir())),5000)
+
+              def test_device_scan_uses_large_cancellable_timeout(self):
+                  calls=[]
+                  def bridge(request,timeout=0):
+                      calls.append((request,timeout))
+                      return [{'id':'a','name':'IMG_001.HEIC','group':'DCIM','size':10}]
+                  rows=IPhoneUSB(bridge).scan(Device('phone','iPhone'))
+                  self.assertEqual(len(rows),1)
+                  self.assertEqual(calls,[({'op':'scan','device':'phone'},900)])
+          """,encoding="utf-8")
+          compile(p.read_text(encoding="utf-8"),str(p),'exec')
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev27_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev27_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -2044,7 +2166,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV26_GUI
+          name: PRISMORA_BETA11_RC2_DEV27_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -2055,7 +2177,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV26 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV27 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -2067,8 +2189,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV26_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV27_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV26_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV26_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV27_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV27_Windows.zip.sha256
           if-no-files-found: error
