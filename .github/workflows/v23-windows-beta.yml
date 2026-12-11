@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV28 QA Windows
+name: V2.3 Beta 11 RC2 DEV29 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -11,12 +11,12 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 220
+    timeout-minutes: 235
     env:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV28_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV29_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1681,6 +1681,94 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev28_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev28_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV29 indexed Takeout JSON matching
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p=Path("candidate/v23/takeout.py")
+          s=p.read_text(encoding="utf-8")
+          old="class TakeoutWorkspace:"
+          assert s.count(old)==1
+          s=s.replace(old,"""class SidecarIndex:
+              # Preserve the original exact-first and ambiguity rules across
+              # split archives in the same logical album.
+              def __init__(self,candidates):
+                  self.names=defaultdict(list)
+                  self.prefixes=defaultdict(list)
+                  for name,path in candidates:
+                      key=name.casefold()
+                      self.names[key].append(path)
+                      stem=key.removesuffix('.json').removesuffix('.supplemental-metadata')
+                      if len(stem)>=20:self.prefixes[stem].append(path)
+                  self.lengths=sorted({len(stem) for stem in self.prefixes})
+              def matches(self,name):
+                  name=name.casefold()
+                  exact=self.names.get(name+'.json',[])+self.names.get(name+'.supplemental-metadata.json',[])
+                  if exact:return exact
+                  result=[]
+                  for n in self.lengths:
+                      if n>len(name):break
+                      result.extend(self.prefixes.get(name[:n],()))
+                  return result
+
+          class TakeoutWorkspace:""")
+          old="""        result=[]
+                  for logical,p in media:
+                      rel=PurePosixPath(logical); name=rel.name.casefold(); candidates=sidecars[rel.parent.as_posix().casefold()]
+                      exact=[q for n,q in candidates if n.casefold() in (name+'.json',name+'.supplemental-metadata.json')]
+                      # Only accept a unique exact name or a unique prefix of at least 20 chars.
+                      prefix=[]
+                      if not exact:
+                          for n,q in candidates:
+                              stem=n.casefold().removesuffix('.json').removesuffix('.supplemental-metadata')
+                              if len(stem)>=20 and name.startswith(stem): prefix.append(q)
+                      matches=exact or prefix"""
+          new="""        result=[]
+                  indexes={album:SidecarIndex(rows) for album,rows in sidecars.items()}
+                  for logical,p in media:
+                      rel=PurePosixPath(logical)
+                      index=indexes.get(rel.parent.as_posix().casefold())
+                      matches=index.matches(rel.name) if index is not None else []"""
+          assert s.count(old)==1,repr(old)
+          s=s.replace(old,new)
+          compile(s,str(p),'exec');p.write_text(s,encoding="utf-8")
+          p=Path("candidate/v23/test_dev29_takeout_index.py")
+          p.write_text("""import unittest
+          from takeout import SidecarIndex
+          from pathlib import Path
+
+          class TakeoutIndexTests(unittest.TestCase):
+              def test_matches_original_contract(self):
+                  rows=[
+                      ('Short.jpg.json',Path('exact1')),
+                      ('short.JPG.supplemental-metadata.json',Path('exact2')),
+                      ('long_filename_prefix_1234.json',Path('prefix1')),
+                      ('long_filename_prefix_123456.json',Path('prefix2')),
+                      ('long_filename_prefix_1234567.jpg.json',Path('exact3')),
+                      ('tiny.json',Path('short')),
+                      ('long_filename_prefix_1234.json',Path('duplicate-prefix')),
+                  ]
+                  def baseline(name):
+                      name=name.casefold()
+                      exact=[p for n,p in rows if n.casefold() in (name+'.json',name+'.supplemental-metadata.json')]
+                      if exact:return exact
+                      result=[]
+                      for n,p in rows:
+                          stem=n.casefold().removesuffix('.json').removesuffix('.supplemental-metadata')
+                          if len(stem)>=20 and name.startswith(stem):result.append(p)
+                      return result
+                  index=SidecarIndex(rows)
+                  for name in ('SHORT.JPG','long_filename_prefix_1234567.jpg','long_filename_prefix_1234568.jpg','long_filename_prefix_1234.jpg','tiny.jpg','missing.jpg'):
+                      self.assertCountEqual(index.matches(name),baseline(name))
+              def test_duplicate_exact_never_guessed(self):
+                  index=SidecarIndex([('photo.jpg.json',Path('a')),('PHOTO.JPG.JSON',Path('b'))])
+                  self.assertEqual(len(index.matches('photo.jpg')),2)
+          """,encoding="utf-8")
+          compile(p.read_text(encoding="utf-8"),str(p),'exec')
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev29_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev29_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -2195,6 +2283,67 @@ jobs:
           '@ | Set-Content -LiteralPath candidate/v23/qa_dev28_usb5000.py -Encoding utf8
           python candidate/v23/qa_dev28_usb5000.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: DEV29 10000 Takeout media split ZIP sidecar integrity gate
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          @'
+          import hashlib,io,json,tempfile,time,zipfile
+          from pathlib import Path
+          from PIL import Image
+          from takeout import TakeoutWorkspace
+          out=Path('gui-qa/stress-takeout10000.json')
+          out.parent.mkdir(parents=True,exist_ok=True)
+          report={'status':'RUNNING','fixture':'10000 synthetic JPEGs; JSON sidecars split across two archives','limits':'local synthetic ZIP extraction and sidecar matching, not complete publishing or real Google export'}
+          def digest(path):
+              with path.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          try:
+              with tempfile.TemporaryDirectory(prefix='pm_takeout10000_') as tmp:
+                  root=Path(tmp);a=root/'part1.zip';b=root/'part2.zip'
+                  image=io.BytesIO();Image.new('RGB',(12,12)).save(image,format='JPEG')
+                  payload=image.getvalue();count=10000
+                  def data(i):return json.dumps({'photoTakenTime':{'timestamp':str(1700000000+i)},'geoDataExif':{'latitude':24.8,'longitude':121.0}})
+                  def name(i):return f'Takeout/Google Photos/Album/long_photo_filename_{i:06d}.jpg'
+                  start=time.perf_counter()
+                  with zipfile.ZipFile(a,'w',compression=zipfile.ZIP_DEFLATED) as z:
+                      for i in range(count):z.writestr(name(i),payload+i.to_bytes(4,'big'))
+                  with zipfile.ZipFile(b,'w',compression=zipfile.ZIP_DEFLATED) as z:
+                      for i in range(count-2):
+                          suffix='.json' if i%2 else '.supplemental-metadata.json'
+                          z.writestr(name(i)+suffix,data(i))
+                      # One ambiguous exact pair and one missing JSON.
+                      z.writestr(name(count-2)+'.json',data(count-2))
+                      z.writestr(name(count-2)+'.supplemental-metadata.json',data(count-2))
+                  original=(digest(a),digest(b))
+                  report['fixture_seconds']=time.perf_counter()-start
+                  start=time.perf_counter()
+                  import datetime as dt
+                  with TakeoutWorkspace([a,b]) as ws:
+                      report['extract_and_match_seconds']=time.perf_counter()-start
+                      assert len(ws.items)==count
+                      seen=set()
+                      for item in ws.items:
+                          i=int(Path(item.logical_path).stem.rsplit('_',1)[1]);seen.add(i)
+                          assert item.path.read_bytes()==payload+i.to_bytes(4,'big')
+                          if i<count-2:
+                              expected=dt.datetime.fromtimestamp(1700000000+i,dt.timezone.utc).strftime('%Y:%m:%d %H:%M:%S')
+                              assert item.captured==expected and item.gps==(24.8,121.0) and item.sidecar is not None and not item.warning
+                          else:
+                              assert item.sidecar is None and item.captured is None and item.gps is None
+                              assert item.warning==('Ambiguous JSON' if i==count-2 else '')
+                      assert seen==set(range(count))
+                      staged=Path(ws._tmp.name)
+                  assert not staged.exists()
+                  assert (digest(a),digest(b))==original
+                  report.update(status='PASS',media=count,matched=count-2,ambiguous=1,missing=1,source_zip_unchanged=True,staging_cleaned=True)
+          except BaseException as exc:
+              report.update(status='FAIL',error=repr(exc));raise
+          finally:
+              out.write_text(json.dumps(report,indent=2),encoding='utf-8')
+              print('DEV29 Takeout',json.dumps(report),flush=True)
+          '@ | Set-Content -LiteralPath candidate/v23/qa_dev29_takeout10000.py -Encoding utf8
+          python candidate/v23/qa_dev29_takeout10000.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: DEV23 100000 photo backup dedup and native recycle gate
         timeout-minutes: 140
         shell: pwsh
@@ -2329,19 +2478,20 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV28_GUI
+          name: PRISMORA_BETA11_RC2_DEV29_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
             gui-qa/stress100k-operations.json
             gui-qa/stress10k-rename-move.json
             gui-qa/stress-usb5000.json
+            gui-qa/stress-takeout10000.json
           if-no-files-found: warn
       - name: Package and verify Windows ZIP
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV28 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV29 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -2353,8 +2503,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV28_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV29_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV28_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV28_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV29_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV29_Windows.zip.sha256
           if-no-files-found: error
