@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV20 QA Windows
+name: V2.3 Beta 11 RC2 DEV21 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV20_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV21_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1115,6 +1115,173 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev20_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev20_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV21 indexed folder recycle and explicit reconciliation
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p=Path("candidate/v23/folder_catalog_archive.py")
+          s=p.read_text(encoding="utf-8")
+          old="row['state'] not in ('PREPARED','RECYCLED')"
+          assert s.count(old)==1
+          s=s.replace(old,"row['state'] not in ('PREPARED','RECYCLED','MISSING_UNCONFIRMED')")
+          p.write_text(s,encoding="utf-8")
+          p=Path("candidate/v23/indexed_folder_recycle.py")
+          p.write_text("""from pathlib import Path
+          from folder_actions import checked_folder,_folder_identity
+          from folder_catalog_archive import ensure_archive,prepare_archive,archive_record,restore_archive
+          from folder_recycle import execute_folder_recycle
+          import json
+
+          def list_archives(db,*,pending_only=False):
+              ensure_archive(db.conn)
+              states=('PREPARED',) if pending_only else ('PREPARED','RECYCLED','MISSING_UNCONFIRMED')
+              placeholders=','.join('?' for _ in states)
+              return [dict(r) for r in db.conn.execute('SELECT token,source,state FROM folder_catalog_archive WHERE state IN ('+placeholders+') ORDER BY rowid DESC',states)]
+
+          def set_state(db,token,state):
+              with db.transaction() as conn:
+                  if conn.execute("UPDATE folder_catalog_archive SET state=? WHERE token=? AND state='PREPARED'",(state,token)).rowcount!=1:
+                      raise ValueError('封存狀態已變更')
+
+          def reconcile_archive(db,token,*,protected=()):
+              row=archive_record(db,token)
+              if row['state']!='PREPARED':raise ValueError('不是未結案封存')
+              root=Path(row['source']);data=json.loads(row['payload'])
+              parent=checked_folder(root.parent,protected=protected)
+              if list(map(str,_folder_identity(parent)))!=data['parent_identity']:
+                  raise ValueError('來源父資料夾失聯或身分變更，保留封存')
+              try:root.lstat()
+              except FileNotFoundError:
+                  # Absence does not prove Windows recycled it. Never retry a
+                  # destructive operation or attach metadata to a replacement.
+                  set_state(db,token,'MISSING_UNCONFIRMED')
+                  return 'MISSING_UNCONFIRMED'
+              restore_archive(db,token,protected=protected)
+              return 'RESTORED'
+
+          def recycle_indexed_folder(plan,db,*,protected=(),cancel=None,trash=None):
+              token=prepare_archive(plan,db,protected=protected,cancel=cancel)
+              try:
+                  execute_folder_recycle(plan,db,protected=protected,cancel=cancel,trash=trash)
+              except Exception:
+                  # If the original survives intact, restore active index. If
+                  # it disappeared or was replaced, keep metadata detached.
+                  try:reconcile_archive(db,token,protected=protected)
+                  except Exception as exc:
+                      raise RuntimeError('索引已安全封存；需重新啟動並核對原始資料夾') from exc
+                  raise
+              set_state(db,token,'RECYCLED')
+              return plan.source,token
+          """,encoding="utf-8")
+          p=Path("candidate/v23/main.py")
+          s=p.read_text(encoding="utf-8")
+          def once(old,new):
+              global s
+              assert s.count(old)==1,repr(old)
+              s=s.replace(old,new)
+          once("from folder_recycle import plan_folder_recycle,execute_folder_recycle", "from folder_recycle import plan_folder_recycle\n        from indexed_folder_recycle import recycle_indexed_folder")
+          once("含照片索引或常用捷徑的資料夾暫不支援。永不永久刪除。","照片索引將封存；若需還原，先從 Windows 回收筒還原資料夾至原位置，再還原索引。永不永久刪除。")
+          once("return execute_folder_recycle(plan,db,protected=(STATE,),cancel=cancel)","return recycle_indexed_folder(plan,db,protected=(STATE,),cancel=cancel)")
+          once("        def finished(source):\n            self.hist=[p for p in self.hist if Path(p)!=source and source not in Path(p).parents]", "        def finished(result):\n            source,token=result\n            self.hist=[p for p in self.hist if Path(p)!=source and source not in Path(p).parents]")
+          once("('移除常用資料夾…',lambda:self.choose_common_folder(remove=True))),","('移除常用資料夾…',lambda:self.choose_common_folder(remove=True)),('還原資料夾索引…',lambda:self.restore_folder_index())),")
+          once("    def folder_target(self,path):", """    def restore_folder_index(self):
+                  from indexed_folder_recycle import list_archives
+                  from folder_catalog_archive import restore_archive
+                  if self.busy or self.lock_manager.state.locked:return
+                  try:
+                      records=list_archives(self.db)
+                      if not records:
+                          self.statusBar().showMessage('沒有待還原的資料夾索引',3000);return
+                      labels=[r['source']+' | '+r['state']+' | '+r['token'] for r in records]
+                      selected,ok=QInputDialog.getItem(self,'還原資料夾索引','先在 Windows 資源回收筒還原原資料夾至原位置，再選擇索引。',labels,0,False)
+                      if not ok:return
+                      token=records[labels.index(selected)]['token']
+                  except Exception as exc:return self.error(exc)
+                  cancel=threading.Event();progress=[(0,0,None)]
+                  def work():
+                      with CatalogDatabase(STATE/'catalog.sqlite') as db:
+                          return restore_archive(db,token,protected=(STATE,),cancel=cancel)
+                  self._rename_work(work,lambda p:(self.open_folder(p),self.statusBar().showMessage('已還原索引',5000)),'驗證並還原資料夾索引…',control=(cancel,progress))
+
+              def folder_target(self,path):""")
+          once("            recover_folder_move(db,protected=(STATE,))\n    except Exception as exc:", """            recover_folder_move(db,protected=(STATE,))
+                      from indexed_folder_recycle import list_archives,reconcile_archive
+                      pending=list_archives(db,pending_only=True)
+                      if pending:
+                          if QMessageBox.question(None,'資料夾回收復原','發現未結案索引封存。是否核對原資料夾？若資料夾已消失，保留封存並標記未確認，不重新回收。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return 1
+                          for record in pending:
+                              state=reconcile_archive(db,record['token'],protected=(STATE,))
+                              if state=='MISSING_UNCONFIRMED':
+                                  QMessageBox.warning(None,'回收狀態未確認','原資料夾不存在；索引已保留於封存。請檢查 Windows 回收筒及原磁碟。'+chr(10)+record['source'])
+              except Exception as exc:""")
+          compile(s,str(p),'exec');p.write_text(s,encoding="utf-8")
+          p=Path("candidate/v23/workflow_gui_qa.py")
+          s=p.read_text(encoding="utf-8")
+          old="'移除常用資料夾…','內容…'"
+          assert s.count(old)==1
+          p.write_text(s.replace(old,"'移除常用資料夾…','還原資料夾索引…','內容…'"),encoding="utf-8")
+          p=Path("candidate/v23/test_dev21_indexed_folder_recycle.py")
+          p.write_text("""import os,tempfile,unittest
+          from pathlib import Path
+          from catalog_db import CatalogDatabase
+          from common_folders import add_folder,list_folders
+          from folder_catalog_archive import prepare_archive,archive_record,restore_archive
+          from folder_recycle import plan_folder_recycle
+          from indexed_folder_recycle import recycle_indexed_folder,list_archives,reconcile_archive
+
+          class IndexedRecycleTests(unittest.TestCase):
+              def setUp(self):
+                  tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+                  self.root=Path(tmp.name).resolve()
+                  self.src=self.root/'source';self.src.mkdir()
+                  self.photo=self.src/'p.jpg';self.photo.write_bytes(b'original')
+                  self.db=CatalogDatabase(self.root/'catalog.sqlite');self.addCleanup(self.db.close)
+                  self.pid=self.db.register_photo(self.photo,rating=4,favorite=True,tags=['trip'])
+                  add_folder(self.db,self.src)
+                  self.plan=plan_folder_recycle(self.src)
+              def test_failure_restores_index(self):
+                  def fail(p):raise OSError('native failure')
+                  with self.assertRaises(OSError):recycle_indexed_folder(self.plan,self.db,trash=fail)
+                  self.assertEqual(self.db.get_photo(self.photo)['photo_id'],self.pid)
+                  self.assertEqual(list_folders(self.db),[str(self.src)])
+                  self.assertFalse(list_archives(self.db))
+              def test_recycle_and_restore_same_identity(self):
+                  staged=self.root/'simulated-trash'
+                  _,token=recycle_indexed_folder(self.plan,self.db,trash=lambda p:Path(p).rename(staged))
+                  self.assertEqual(archive_record(self.db,token)['state'],'RECYCLED')
+                  self.assertIsNone(self.db.get_photo(self.photo))
+                  staged.rename(self.src)
+                  restore_archive(self.db,token)
+                  self.assertEqual(self.db.get_photo(self.photo)['photo_id'],self.pid)
+                  self.assertIn('trip',self.db.get_photo(self.photo)['tags'])
+              def test_missing_after_interruption_is_unconfirmed(self):
+                  token=prepare_archive(self.plan,self.db)
+                  self.src.rename(self.root/'elsewhere')
+                  self.assertEqual(reconcile_archive(self.db,token),'MISSING_UNCONFIRMED')
+                  self.assertIsNone(self.db.get_photo(self.photo))
+                  self.assertEqual(archive_record(self.db,token)['state'],'MISSING_UNCONFIRMED')
+              def test_restart_before_recycle_restores_original(self):
+                  token=prepare_archive(self.plan,self.db)
+                  with CatalogDatabase(self.db.db_path) as reopened:
+                      self.assertEqual(reconcile_archive(reopened,token),'RESTORED')
+                      self.assertEqual(reopened.get_photo(self.photo)['photo_id'],self.pid)
+              def test_replaced_source_retains_pending_archive(self):
+                  token=prepare_archive(self.plan,self.db)
+                  self.src.rename(self.root/'original');self.src.mkdir()
+                  with self.assertRaises(ValueError):reconcile_archive(self.db,token)
+                  self.assertEqual(archive_record(self.db,token)['state'],'PREPARED')
+              @unittest.skipUnless(os.name=='nt','Windows native recycle')
+              def test_actual_native_indexed_folder_recycle(self):
+                  _,token=recycle_indexed_folder(self.plan,self.db)
+                  self.assertFalse(self.src.exists())
+                  self.assertIsNone(self.db.get_photo(self.photo))
+                  self.assertEqual(archive_record(self.db,token)['state'],'RECYCLED')
+          """,encoding="utf-8")
+          compile(p.read_text(encoding="utf-8"),str(p),'exec')
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev21_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev21_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -1409,7 +1576,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV20_GUI
+          name: PRISMORA_BETA11_RC2_DEV21_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -1418,7 +1585,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV20 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV21 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -1430,8 +1597,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV20_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV21_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV20_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV20_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV21_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV21_Windows.zip.sha256
           if-no-files-found: error
