@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV24 QA Windows
+name: V2.3 Beta 11 RC2 DEV25 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV24_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV25_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1373,6 +1373,57 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev24_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev24_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV25 bounded thumbnail icons and persistent item references
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p=Path("candidate/v23/main.py")
+          s=p.read_text(encoding="utf-8")
+          def once(old,new):
+              global s
+              assert s.count(old)==1,repr(old)
+              s=s.replace(old,new)
+          once("    def visible_start(self, top):", """    THUMB_LIMIT=256
+
+              def clear_thumbnail_refs(self):
+                  self.thumbnail_refs={}
+
+              def touch_thumbnail(self,path):
+                  refs=getattr(self,'thumbnail_refs',None)
+                  if refs is not None and path in refs:
+                      refs[path]=refs.pop(path)
+
+              def remember_thumbnail(self,path,icon,index,cache):
+                  # The index is invalid after a model reset. Do not search
+                  # the full library or attach a stale callback to a new item.
+                  if not index.isValid():return
+                  item=self.item(index.row())
+                  if item is None or item.data(Qt.ItemDataRole.UserRole)!=path:return
+                  refs=getattr(self,'thumbnail_refs',None)
+                  if refs is None:self.clear_thumbnail_refs();refs=self.thumbnail_refs
+                  refs.pop(path,None)
+                  refs[path]=index
+                  cache[path]=icon
+                  item.setIcon(icon)
+                  while len(refs)>self.THUMB_LIMIT:
+                      old=next(iter(refs));idx=refs.pop(old)
+                      cache.pop(old,None)
+                      if idx.isValid():
+                          previous=self.item(idx.row())
+                          if previous is not None and previous.data(Qt.ItemDataRole.UserRole)==old:
+                              fallback=self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay) if Path(old).suffix.lower() in VIDEO else QIcon()
+                              previous.setIcon(fallback)
+
+              def visible_start(self, top):""")
+          once("term=self.search.text().casefold(); self.gallery.setUpdatesEnabled(False); self.gallery.clear()", "term=self.search.text().casefold(); self.gallery.setUpdatesEnabled(False); self.gallery.clear(); self.thumbs.clear(); self.gallery.clear_thumbnail_refs()")
+          once("            if p in self.thumbs or p in self.pending:continue", "            if p in self.thumbs:\n                self.gallery.touch_thumbnail(p);continue\n            if p in self.pending:continue")
+          old="; self.thumbs[p]=icon\n                if persistent.isValid():\n                    x=self.gallery.item(persistent.row())\n                    if x is not None and x.data(Qt.ItemDataRole.UserRole)==p:\n                        x.setIcon(icon);return\n                # A filter or rebuild may have invalidated the original index.\n                for x in self.gallery.findItems(Path(p).name,Qt.MatchFlag.MatchExactly):\n                    if x.data(Qt.ItemDataRole.UserRole)==p:x.setIcon(icon)"
+          once(old,"\n                self.gallery.remember_thumbnail(p,icon,persistent,self.thumbs)")
+          compile(s,str(p),'exec');p.write_text(s,encoding="utf-8")
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev25_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev25_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -1664,6 +1715,42 @@ jobs:
                   jobs.clear()
                   assert not probe.pending
               assert 0<len(probe.thumbs)<=12
+              # Exercise hundreds of disjoint actual viewports. Each callback
+              # creates a real QPixmap/QIcon, not a Python-only cache marker.
+              start=time.perf_counter();max_icons=0;max_refs=0;decoded=0
+              for row in range(100, count-100, 500):
+                  gallery.scrollToItem(gallery.item(row),QAbstractItemView.ScrollHint.PositionAtCenter)
+                  app.processEvents()
+                  gallery.rect_calls=0
+                  Browser.queue_thumbs(probe)
+                  assert 0<len(jobs)<=4 and len(probe.pending)<=8
+                  assert gallery.rect_calls<500
+                  for fn,done in jobs:
+                      done(fn());decoded+=1
+                  jobs.clear()
+                  assert not probe.pending
+                  max_icons=max(max_icons,len(probe.thumbs))
+                  max_refs=max(max_refs,len(gallery.thumbnail_refs))
+                  assert max_icons<=gallery.THUMB_LIMIT and max_refs<=gallery.THUMB_LIMIT
+              assert decoded>gallery.THUMB_LIMIT
+              assert set(probe.thumbs)==set(gallery.thumbnail_refs)
+              # Verify the item itself no longer owns evicted icons, rather
+              # than just shrinking the Python dictionary.
+              live=0
+              for i in range(gallery.count()):
+                  item=gallery.item(i)
+                  if not item.icon().isNull():
+                      live+=1
+                      assert item.data(Qt.ItemDataRole.UserRole) in probe.thumbs
+              assert 0<live<=gallery.THUMB_LIMIT
+              # An async completion from before a model clear is discarded.
+              from PySide6.QtCore import QPersistentModelIndex
+              from PySide6.QtGui import QIcon
+              stale=QPersistentModelIndex(gallery.indexFromItem(gallery.item(0)))
+              gallery.clear();probe.thumbs.clear();gallery.clear_thumbnail_refs()
+              gallery.remember_thumbnail('stale.jpg',QIcon(),stale,probe.thumbs)
+              assert not probe.thumbs and not gallery.thumbnail_refs
+              report['thumbnail_retention']={'decoded':decoded,'max_cached_icons':max_icons,'max_item_refs':max_refs,'live_item_icons':live,'limit':gallery.THUMB_LIMIT,'seconds':time.perf_counter()-start,'stale_callback_rejected':True,'scope':'retained Qt icon count, not process RSS or disk cache size'}
               gallery.close()
               print(json.dumps(report),flush=True)
               out.write_text(json.dumps(report,indent=2),encoding="utf-8")
@@ -1903,7 +1990,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV24_GUI
+          name: PRISMORA_BETA11_RC2_DEV25_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -1914,7 +2001,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV24 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV25 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -1926,8 +2013,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV24_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV25_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV24_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV24_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV25_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV25_Windows.zip.sha256
           if-no-files-found: error
