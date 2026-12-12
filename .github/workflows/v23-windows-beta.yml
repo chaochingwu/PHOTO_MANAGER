@@ -1,4 +1,4 @@
-name: V2.3 Beta 11 RC2 DEV30 QA Windows
+name: V2.3 Beta 11 RC2 DEV31 QA Windows
 on:
   push:
     branches: ['develop/v2.3-r14-patch01']
@@ -16,7 +16,7 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV30_Windows.zip
+      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_DEV31_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1906,6 +1906,22 @@ jobs:
           '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev30_patch.py" -Encoding utf8
           python "$env:RUNNER_TEMP/dev30_patch.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Apply DEV31 embedded editor project persistence
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p=Path('candidate/v23/image_editor.py')
+          s=p.read_text(encoding='utf-8')
+          assert 'HISTORY_LIMIT = 64' in s and 'native_move(tmp,out,file_identity(tmp))' in s
+          a=s.index('    def save_project(');b=s.index('    def export_image(',a)
+          s=s[:a]+"    def save_project(self, project_path):\n        import base64, io, os, tempfile\n        p = Path(project_path)\n        if not str(p).endswith('.json'):\n            p = Path(f'{p}.pmproj.json')\n        if self.source_path and p.resolve() == self.source_path.resolve():\n            raise ValueError('Cannot overwrite source image')\n        buf = io.BytesIO()\n        self.base_image.save(buf, format='PNG')\n        payload = dict(version='2.3-beta11-dev31', source_path=str(self.source_path) if self.source_path else None, canvas_size=list(self.base_image.size), next_callout_num=self.next_callout_num, objects=[o.to_dict() for o in self.objects], base_image_png=base64.b64encode(buf.getvalue()).decode('ascii'))\n        p.parent.mkdir(parents=True, exist_ok=True)\n        tmp = None\n        try:\n            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=p.parent, delete=False) as f:\n                tmp = Path(f.name)\n                json.dump(payload, f, ensure_ascii=False)\n                f.flush()\n                os.fsync(f.fileno())\n            os.replace(tmp, p)\n        finally:\n            if tmp is not None and tmp.exists():\n                tmp.unlink()\n        return p\n\n    def load_project(self, project_path):\n        import base64, io\n        data = json.loads(Path(project_path).read_text(encoding='utf-8'))\n        size = tuple(map(int, data.get('canvas_size', [1024, 768])))\n        if len(size) != 2 or min(size) <= 0 or size[0]*size[1] > 100_000_000:\n            raise ValueError('Invalid canvas size')\n        source = Path(data['source_path']) if data.get('source_path') else None\n        if 'base_image_png' in data:\n            with Image.open(io.BytesIO(base64.b64decode(data['base_image_png'], validate=True))) as im:\n                if im.format != 'PNG' or im.size != size:\n                    raise ValueError('Invalid embedded canvas')\n                image = im.convert('RGBA')\n        elif source is not None and source.is_file():\n            with Image.open(source) as im:\n                image = im.convert('RGBA').resize(size)\n        else:\n            image = Image.new('RGBA', size, (32, 34, 38, 255))\n        objects = [CanvasObject.from_dict(item) for item in data.get('objects', [])]\n        ids = [o.obj_id for o in objects]\n        if len(ids) != len(set(ids)):\n            raise ValueError('Duplicate object IDs')\n        counter = max([int(i[4:]) for i in ids if i.startswith('obj_') and i[4:].isdigit()] + [0])\n        next_num = max([int(data.get('next_callout_num', 1)), 1] + [int(o.callout_index)+1 for o in objects if o.callout_index is not None])\n        self.base_image, self.source_path, self.objects = image, source, objects\n        self._obj_counter, self.next_callout_num = counter, next_num\n        self.selected_id = None\n        self.active_tool = 'select'\n        self._undo_stack.clear()\n        self._redo_stack.clear()\n\n"+s[b:]
+          compile(s,str(p),'exec');p.write_text(s,encoding='utf-8')
+
+          Path('candidate/v23/test_dev31_persistence.py').write_text("import unittest,tempfile,json\nfrom pathlib import Path\nfrom PIL import Image\nfrom image_editor import ImageEditorEngine\nclass Dev31Tests(unittest.TestCase):\n    def test_roundtrip(self):\n        with tempfile.TemporaryDirectory() as d:\n            root=Path(d);original=root/'original.png'\n            Image.new('RGBA',(40,30),'red').save(original);raw=original.read_bytes()\n            e=ImageEditorEngine();e.load_image(original);e.flood_fill_canvas(0,0,'#ffffff');e.rotate_image(90);e.flip_image();e.crop_image(0,0,20,25);e.add_object('rect',1,1,5,5)\n            expected=e.base_image.tobytes();rendered=e.render_image().tobytes();p=e.save_project(root/'project.json')\n            self.assertEqual(original.read_bytes(),raw);original.unlink()\n            f=ImageEditorEngine();f.load_project(p)\n            self.assertEqual(f.base_image.tobytes(),expected);self.assertEqual(f.render_image().tobytes(),rendered)\n            f.add_object('rect',2,2,4,4);self.assertEqual(len({o.obj_id for o in f.objects}),len(f.objects))\n            bad=json.loads(p.read_text());bad['base_image_png']='invalid!';bp=root/'bad.json';bp.write_text(json.dumps(bad));before=f.base_image.tobytes();ids=[o.obj_id for o in f.objects]\n            with self.assertRaises(Exception):f.load_project(bp)\n            self.assertEqual(f.base_image.tobytes(),before);self.assertEqual([o.obj_id for o in f.objects],ids)\n            legacy=root/'legacy.json';legacy.write_text(json.dumps({'canvas_size':[5,6],'objects':[]}));f.load_project(legacy)\n            self.assertIsNone(f.source_path);self.assertEqual(f.base_image.size,(5,6));self.assertFalse(f._undo_stack or f._redo_stack)\n",encoding='utf-8')
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/dev31_patch.py" -Encoding utf8
+          python "$env:RUNNER_TEMP/dev31_patch.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stamp candidate build metadata
         run: python candidate/v23/stamp_build.py
       - name: Install dependencies
@@ -2615,7 +2631,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV30_GUI
+          name: PRISMORA_BETA11_RC2_DEV31_GUI
           path: |
             gui-qa/**/*.png
             gui-qa/stress100k.json
@@ -2628,7 +2644,7 @@ jobs:
         shell: pwsh
         run: |
           @'
-          PRISMORA V2.3 Beta 11 RC2 DEV30 (Windows x64)
+          PRISMORA V2.3 Beta 11 RC2 DEV31 (Windows x64)
           Unzip the entire file. Open PRISMORA/PRISMORA.exe.
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
@@ -2640,8 +2656,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_DEV30_RELEASE
+          name: PRISMORA_BETA11_RC2_DEV31_RELEASE
           path: |
-            PRISMORA_V2.3_BETA11_RC2_DEV30_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_DEV30_Windows.zip.sha256
+            PRISMORA_V2.3_BETA11_RC2_DEV31_Windows.zip
+            PRISMORA_V2.3_BETA11_RC2_DEV31_Windows.zip.sha256
           if-no-files-found: error
