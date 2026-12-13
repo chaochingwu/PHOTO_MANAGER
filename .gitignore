@@ -1,0 +1,10 @@
+.qa/
+.venv/
+FINAL_DELIVERY/
+dist/
+build/
+*.spec
+__pycache__/
+*.py[cod]
+gui-qa/
+PRISMORA_DEV31_INTEGRATED_SOURCE_CANDIDATE_3adc8b1.zip
