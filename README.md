@@ -17,7 +17,7 @@ python -m pip install -r requirements-lock.txt
 
 ## 開發及驗收規範
 
-唯一開發分支為 develop/v2.3-r14-patch01。正式程式在 candidate/v23。candidate/qa 包含獨立媒體測試與效能比較基準。舊版 v22、v23 和歷史發行檔僅供追溯。禁止覆寫原檔、以永久刪除代替回收，或在正式照片庫跑測試。保留相容的資料識別名稱。縮圖 SQLite 僅存可重建預覽，禁止套用其同步設定至相片資料庫。
+唯一開發分支為 develop/v2.3-r14-patch01。正式程式在 candidate/v23。candidate/qa 包含獨立媒體測試與效能比較基準。2026-12-15 清理：舊版根目錄 v22、v23、V2.0 ZIP、V22 驗收文件及過時建置流程已從此開發分支移除；完整歷史可由 Git commit 7e63d43107112bc03c77a128d6e6346fa1bd80e6 追溯與還原。保留 candidate/ 及現行 Windows QA。HOTFIX-10 仍待整合，非正式 Release。禁止覆寫原檔、以永久刪除代替回收，或在正式照片庫跑測試。保留相容的資料識別名稱。縮圖 SQLite 僅存可重建預覽，禁止套用其同步設定至相片資料庫。
 
 在獨立 Windows 測試帳號及可互動桌面執行下列命令。原生測試需要建立符號連結的權限，會將產生的測試檔送往資源回收筒。各步驟須檢查結束碼。CI 完整流程見 .github/workflows/v23-windows-beta.yml。
 
