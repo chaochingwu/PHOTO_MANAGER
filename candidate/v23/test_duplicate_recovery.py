@@ -82,7 +82,7 @@ class DuplicateRecoveryTests(unittest.TestCase):
         self.assertEqual(self.db.get_photo(self.keeper)['tags'],['duplicate-tag','keeper-tag'])
 
     def test_keeper_stale_hash_is_archived_before_rebuild(self):
-        self.db.register_photo(self.keeper,sha256='0'*64,favorite=False,rating=1)
+        self.db.conn.execute("UPDATE photos SET sha256=? WHERE file_path=?;",('0'*64,str(self.keeper.resolve())))
         self.db.add_tags(self.keeper,['stale-keeper-tag'])
         log,moved,errors=self.recovery.execute(self.action(),db=self.db)
         self.assertEqual(moved,[self.duplicate])
