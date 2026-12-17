@@ -74,7 +74,7 @@ class DuplicateRecoveryTests(unittest.TestCase):
                 raise OSError('simulated crash after move')
             original(log,row)
         with patch.object(self.recovery,'_append',side_effect=interrupted):
-            log,moved,errors=self.recovery.execute(self.action(),db=self.db)
+            log,moved,errors=self.recovery.execute(self.action(),db=self.db,return_details=True)
         self.assertEqual(moved,[self.duplicate])
         self.assertTrue(errors)
         self.assertFalse(self.duplicate.exists())
@@ -89,7 +89,7 @@ class DuplicateRecoveryTests(unittest.TestCase):
     def test_keeper_stale_hash_is_archived_before_rebuild(self):
         self.db.conn.execute("UPDATE photos SET sha256=? WHERE file_path=?;",('0'*64,str(self.keeper.resolve())))
         self.db.add_tags(self.keeper,['stale-keeper-tag'])
-        log,moved,errors=self.recovery.execute(self.action(),db=self.db)
+        log,moved,errors=self.recovery.execute(self.action(),db=self.db,return_details=True)
         self.assertEqual(moved,[self.duplicate])
         self.assertTrue(errors)
         keeper=self.db.get_photo(self.keeper)
@@ -102,7 +102,7 @@ class DuplicateRecoveryTests(unittest.TestCase):
         self.assertIn('stale-keeper-tag',archived['tags_json'])
 
     def test_undo_resumes_after_atomic_publish_before_restored_event(self):
-        log,moved,errors=self.recovery.execute(self.action(),db=self.db)
+        log,moved,errors=self.recovery.execute(self.action(),db=self.db,return_details=True)
         self.assertEqual(moved,[self.duplicate])
         import organize
         original=organize.native_move
@@ -120,7 +120,7 @@ class DuplicateRecoveryTests(unittest.TestCase):
         paired=self.photos/'duplicate.MOV'
         paired.write_bytes(b'motion')
         with self.assertRaises(SafetyError):
-            self.recovery.execute(self.action(),db=self.db)
+            self.recovery.execute(self.action(),db=self.db,return_details=True)
 
     def test_cancel_stops_at_file_boundary_without_moving_source(self):
         cancel=Event()
