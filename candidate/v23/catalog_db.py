@@ -99,6 +99,15 @@ class CatalogDatabase:
                 created_at REAL NOT NULL DEFAULT (julianday('now'))
             );
 
+            CREATE TABLE IF NOT EXISTS duplicate_metadata_migrations (
+                migration_id TEXT PRIMARY KEY,
+                duplicate_path TEXT NOT NULL,
+                keeper_path TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                created_at REAL NOT NULL DEFAULT (julianday('now'))
+            );
+
             CREATE TABLE IF NOT EXISTS catalog_path_conflicts (
                 conflict_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 migration_id TEXT NOT NULL,
@@ -351,6 +360,106 @@ class CatalogDatabase:
             (str(migration_id),),
         ).fetchone()
         return row["outcome"] if row else None
+
+    def has_duplicate_metadata_migration(self, migration_id: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM duplicate_metadata_migrations WHERE migration_id=?;",
+            (str(migration_id),),
+        ).fetchone() is not None
+
+    def get_duplicate_metadata_outcome(self, migration_id: str) -> Optional[str]:
+        row = self.conn.execute(
+            "SELECT outcome FROM duplicate_metadata_migrations WHERE migration_id=?;",
+            (str(migration_id),),
+        ).fetchone()
+        return row["outcome"] if row else None
+
+    def merge_duplicate_metadata(
+        self,
+        duplicate_path: Path | str,
+        keeper_path: Path | str,
+        expected_sha256: str,
+        *,
+        migration_id: str,
+    ) -> str:
+        """Merge duplicate metadata into the keeper; retain the duplicate row for Undo."""
+        duplicate_norm=self._norm_path(duplicate_path)
+        keeper_norm=self._norm_path(keeper_path)
+        digest=str(expected_sha256).lower()
+        migration_id=str(migration_id).strip()
+        if duplicate_norm==keeper_norm:
+            raise CatalogError("重複檔與保留檔不可相同")
+        if len(digest)!=64 or any(c not in "0123456789abcdef" for c in digest):
+            raise CatalogError("重複媒體 SHA256 無效")
+        if not migration_id or len(migration_id)>256:
+            raise CatalogError("重複 Metadata 遷移 ID 無效")
+        with self.transaction() as conn:
+            existing=conn.execute(
+                "SELECT outcome FROM duplicate_metadata_migrations WHERE migration_id=?;",
+                (migration_id,),
+            ).fetchone()
+            if existing:
+                return existing["outcome"]
+            duplicate=conn.execute(
+                "SELECT photo_id,sha256,favorite,rating FROM photos WHERE file_path=?;",
+                (duplicate_norm,),
+            ).fetchone()
+            keeper=conn.execute(
+                "SELECT photo_id,sha256,favorite,rating FROM photos WHERE file_path=?;",
+                (keeper_norm,),
+            ).fetchone()
+            outcome="NO_DUPLICATE_METADATA"
+            if duplicate:
+                if duplicate["sha256"] and duplicate["sha256"]!=digest:
+                    outcome="DUPLICATE_HASH_MISMATCH"
+                else:
+                    duplicate_id=int(duplicate["photo_id"])
+                    tag_rows=conn.execute(
+                        "SELECT t.name FROM photo_tags pt JOIN tags t ON t.tag_id=pt.tag_id WHERE pt.photo_id=? ORDER BY t.name;",
+                        (duplicate_id,),
+                    ).fetchall()
+                    duplicate_tags=[r["name"] for r in tag_rows]
+                    if keeper and keeper["sha256"] and keeper["sha256"]!=digest:
+                        keeper_id=int(keeper["photo_id"])
+                        keeper_tags=conn.execute(
+                            "SELECT t.name FROM photo_tags pt JOIN tags t ON t.tag_id=pt.tag_id WHERE pt.photo_id=? ORDER BY t.name;",
+                            (keeper_id,),
+                        ).fetchall()
+                        conn.execute(
+                            """INSERT OR IGNORE INTO catalog_path_conflicts
+                               (migration_id,file_path,photo_id,sha256,favorite,rating,tags_json)
+                               VALUES (?,?,?,?,?,?,?);""",
+                            (migration_id,keeper_norm,keeper_id,keeper["sha256"],int(keeper["favorite"]),int(keeper["rating"]),json.dumps([r["name"] for r in keeper_tags],ensure_ascii=False)),
+                        )
+                        conn.execute("DELETE FROM photos WHERE photo_id=?;",(keeper_id,))
+                        keeper=None
+                        outcome="ARCHIVED_KEEPER_STALE_CREATED"
+                    if keeper:
+                        keeper_id=int(keeper["photo_id"])
+                        conn.execute(
+                            """UPDATE photos SET favorite=MAX(favorite,?),rating=MAX(rating,?),
+                               sha256=COALESCE(?,sha256),updated_at=julianday('now') WHERE photo_id=?;""",
+                            (int(duplicate["favorite"]),int(duplicate["rating"]),digest,keeper_id),
+                        )
+                        self._attach_tags_in_tx(keeper_id,duplicate_tags)
+                        if outcome!="ARCHIVED_KEEPER_STALE_CREATED":
+                            outcome="MERGED"
+                    else:
+                        cursor=conn.execute(
+                            """INSERT INTO photos(file_path,sha256,favorite,rating,updated_at)
+                               VALUES (?,?,?,?,julianday('now'));""",
+                            (keeper_norm,digest,int(duplicate["favorite"]),int(duplicate["rating"])),
+                        )
+                        self._attach_tags_in_tx(int(cursor.lastrowid),duplicate_tags)
+                        if outcome!="ARCHIVED_KEEPER_STALE_CREATED":
+                            outcome="CREATED_KEEPER"
+            conn.execute(
+                """INSERT INTO duplicate_metadata_migrations
+                   (migration_id,duplicate_path,keeper_path,sha256,outcome)
+                   VALUES (?,?,?,?,?);""",
+                (migration_id,duplicate_norm,keeper_norm,digest,outcome),
+            )
+        return outcome
 
     def _relocate_photo_in_tx(
         self,
