@@ -208,3 +208,23 @@ if __name__ == "__main__":
             second = reconcile_organize_catalog(self.db, self.organizer.logs)
         self.assertGreaterEqual(second["already_applied"], 1)
         self.assertFalse(second["warnings"])
+    def test_native_journal_identity_mismatch_is_not_migrated(self):
+        old=self.source/'old.jpg'
+        self.add_photo(old)
+        original=self.organizer._append
+        def fail_after_move(log,record):
+            if record.get('event')=='MOVED':
+                raise OSError('simulated journal interruption')
+            original(log,record)
+        with patch.object(self.organizer,'_append',side_effect=fail_after_move):
+            with self.assertRaises(OSError):
+                self.organizer.execute(self.make_plan(old,native=True))
+        target=self.dest/'renamed.jpg'
+        replacement=self.dest/'replacement.jpg'
+        replacement.write_bytes(target.read_bytes())
+        replacement.replace(target)
+        report=reconcile_organize_catalog(self.db,self.organizer.logs)
+        self.assertEqual(report['migrated'],0)
+        self.assertTrue(report['warnings'])
+        self.assertIsNotNone(self.db.get_photo(old))
+        self.assertTrue(target.exists())

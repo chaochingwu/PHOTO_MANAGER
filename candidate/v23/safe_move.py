@@ -75,6 +75,7 @@ def move_files(paths, folder, db, rename=None):
         for src, dst, record in reversed(done):
             try:
                 _append(log, dict(record, event="UNDO_PREPARED"))
+                check_identity(dst,record["identity"])
                 rename(dst, src)
                 check_identity(src, record["identity"])
                 _append(log, dict(record, event="UNDONE"))

@@ -96,6 +96,7 @@ def execute(pairs, db, move=None):
         for src, dst, record in reversed(done):
             try:
                 _append_journal(log, dict(record, event="UNDO_PREPARED"))
+                check_identity(dst,record["identity"])
                 move(dst, src)
                 check_identity(src, record["identity"])
                 _append_journal(log, dict(record, event="UNDONE"))

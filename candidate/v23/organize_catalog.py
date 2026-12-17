@@ -65,8 +65,10 @@ def _forward_candidate(record, events):
     moved = next((e for e in reversed(events) if e.get("event") == "MOVED"), None)
     if record.get("mode") == "native":
         identity = (moved or record).get("dest_identity") or record.get("identity")
-        if not identity or not _same_identity(dst, identity):
-            return None
+        if not identity:
+            raise SafetyError("native organize journal 缺少檔案身分")
+        if not _same_identity(dst, identity):
+            raise SafetyError(f"目的檔案身分已變更，停止 Metadata 遷移：{dst}")
         return src, dst, None
 
     recovery = reject_links(Path(record["recovery"]))
@@ -81,10 +83,7 @@ def _forward_candidate(record, events):
             if not _same_identity(dst, expected_dest):
                 return None
         elif not dst.is_file():
-            # Legacy MOVED records were fsynced only after both copies had
-            # passed SHA verification. Do not re-hash every old media file
-            # during every application startup.
-            return None
+            raise SafetyError(f"Journal 已完成但目的檔不存在：{dst})
     else:
         # PREPARED without MOVED can be the crash window after source rename.
         # Require both retained recovery original and published destination.
@@ -111,14 +110,18 @@ def _reverse_candidate(record, events):
         if not src.exists() or dst.exists():
             return None
         identity = record.get("identity")
-        if not identity or not _same_identity(src, identity):
-            return None
+        if not identity:
+            raise SafetyError("native undo journal 缺少檔案身分")
+        if not _same_identity(src, identity):
+            raise SafetyError(f"復原檔案身分已變更，停止 Metadata 遷移：{src}")
         return dst, src, None
 
     if restored:
         expected = restored.get("restored_identity")
-        if not expected or not _same_identity(src, expected):
-            return None
+        if not expected:
+            raise SafetyError("UNDO_RESTORED journal 缺少來源身分")
+        if not _same_identity(src, expected):
+            raise SafetyError(f"復原來源身分已變更，停止 Metadata 遷移：{src}")
         return dst, src, record.get("sha256")
 
     # Legacy journals did not persist restored_identity. Only a completed
@@ -131,11 +134,9 @@ def _reverse_candidate(record, events):
         digest = record.get("sha256")
         if not digest or not parked.is_file():
             return None
-        if undone:
-            # UNDONE is appended after both paths have been SHA-verified.
-            # Older completed logs can be replayed without re-reading media.
-            return dst, src, digest
-        # Legacy crash window: park succeeded but UNDONE was not flushed.
+        # Legacy journals lack durable file identities; verify their bytes
+        # once before moving metadata. The SQLite migration ledger skips this
+        # full-file verification on every later startup.
         checked_file(src, digest)
         checked_file(parked, digest)
         return dst, src, digest
