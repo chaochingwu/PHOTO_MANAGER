@@ -208,6 +208,7 @@ class FolderSyncManager:
         for i, (rel, action, lh, rh) in enumerate(actionable):
             self._check_cancel(cancel)
             src, dst, digest = (self.source_dir / rel, self.dest_dir / rel, lh) if action == "TO_RIGHT" else (self.dest_dir / rel, self.source_dir / rel, rh)
+            dst_root = self.dest_dir if action == "TO_RIGHT" else self.source_dir
             if progress:
                 progress("安全補充檔案", i, len(actionable), src)
             self._check_cancel(cancel)
