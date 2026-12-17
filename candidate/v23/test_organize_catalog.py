@@ -144,6 +144,7 @@ class OrganizeCatalogTests(unittest.TestCase):
         self.assertEqual(report["migrated"], 1)
         moved = self.db.get_photo(new)
         self.assertEqual(moved["tags"], ["source-tag"])
+        self.assertEqual(report["archived_conflicts"], 1)
         archived = self.db.conn.execute(
             "SELECT tags_json, sha256 FROM catalog_path_conflicts WHERE file_path=?",
             (str(new.resolve()),),
@@ -190,6 +191,7 @@ if __name__ == "__main__":
         merged = self.db.get_photo(new)
         self.assertEqual(merged["tags"], ["destination-tag", "source-tag"])
         self.assertEqual(merged["rating"], 5)
+        self.assertEqual(report["merged_conflicts"], 1)
         archived = self.db.conn.execute(
             "SELECT tags_json FROM catalog_path_conflicts WHERE file_path=?",
             (str(new.resolve()),),

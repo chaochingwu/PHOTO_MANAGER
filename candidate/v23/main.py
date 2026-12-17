@@ -1630,10 +1630,14 @@ class Browser(QMainWindow):
                 log,rows=result
                 report=reconcile_after()
                 status='已停止' if cancel.is_set() else '完成'
-                message=f'已整理 {len(rows)}/{len(plan)} 筆。Metadata 遷移 {report["migrated"]} 筆；可從復原整理還原原路徑。'
+                message=f'已整理 {len(rows)}/{len(plan)} 筆。Metadata 遷移 {report["migrated"]} 筆；封存衝突 {report["archived_conflicts"]} 筆；可從復原整理還原原路徑。'
                 if report['warnings']:message+=chr(10)+'部分 Metadata 尚待核對，原始紀錄已保留。'
                 QMessageBox.information(self,status,message);self.open_folder(dst)
-            self._rename_work(lambda:self.organizer.execute(plan,cancel=cancel,progress=report,preflight_progress=preflight),finished,'照片重整中…',control=(cancel,progress),failed=reconcile_after)
+            def failed():
+                report=reconcile_after()
+                self.open_folder(self.folder,False)
+                if report['warnings']:logging.error('Organizer partial operation needs catalog review: %s',report['warnings'])
+            self._rename_work(lambda:self.organizer.execute(plan,cancel=cancel,progress=report,preflight_progress=preflight),finished,'照片重整中…',control=(cancel,progress),failed=failed)
         self._rename_work(lambda:preview_organize(paths,dst,namer,in_place=in_place,number_conflicts=True,native=True,cancel=cancel,progress=report_plan),planned,'整理規劃中…',control=(cancel,progress))
     def undo_organize(self):
         logs=self.organizer.recent()

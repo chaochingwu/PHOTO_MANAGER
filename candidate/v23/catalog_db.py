@@ -345,6 +345,13 @@ class CatalogDatabase:
             (str(migration_id),),
         ).fetchone() is not None
 
+    def get_path_migration_outcome(self, migration_id: str) -> Optional[str]:
+        row = self.conn.execute(
+            "SELECT outcome FROM catalog_path_migrations WHERE migration_id=?;",
+            (str(migration_id),),
+        ).fetchone()
+        return row["outcome"] if row else None
+
     def relocate_photo(
         self,
         old_path: Path | str,

@@ -64,8 +64,11 @@ def _forward_candidate(record, events):
         if expected_dest:
             if not _same_identity(dst, expected_dest):
                 return None
-        else:
-            checked_file(dst, digest)
+        elif not dst.is_file():
+            # Legacy MOVED records were fsynced only after both copies had
+            # passed SHA verification. Do not re-hash every old media file
+            # during every application startup.
+            return None
     else:
         # PREPARED without MOVED can be the crash window after source rename.
         # Require both retained recovery original and published destination.
@@ -105,13 +108,18 @@ def _reverse_candidate(record, events):
     # Legacy journals did not persist restored_identity. Only a completed
     # UNDONE/park operation with both files hash-verified can be reconciled.
     if (undone or undo_park) and src.exists() and not dst.exists():
-        parked_value = undone.get("parked") or undo_park.get("parked")
+        parked_value = (undone or {}).get("parked") or (undo_park or {}).get("parked")
         if not parked_value:
             return None
         parked = reject_links(Path(parked_value))
         digest = record.get("sha256")
-        if not digest:
+        if not digest or not parked.is_file():
             return None
+        if undone:
+            # UNDONE is appended after both paths have been SHA-verified.
+            # Older completed logs can be replayed without re-reading media.
+            return dst, src, digest
+        # Legacy crash window: park succeeded but UNDONE was not flushed.
         checked_file(src, digest)
         checked_file(parked, digest)
         return dst, src, digest
@@ -125,7 +133,7 @@ def reconcile_organize_catalog(db, logs_dir: Path | str) -> dict:
     migration and its idempotency ledger entry share one SQLite transaction.
     """
     root = Path(logs_dir)
-    report = {"migrated": 0, "no_metadata": 0, "already_applied": 0, "warnings": []}
+    report = {"migrated": 0, "no_metadata": 0, "already_applied": 0, "merged_conflicts": 0, "archived_conflicts": 0, "warnings": []}
     if not root.exists():
         return report
     for log in sorted(root.glob("*.jsonl")):
@@ -146,18 +154,19 @@ def reconcile_organize_catalog(db, logs_dir: Path | str) -> dict:
             else:
                 events.setdefault(source, []).append(item)
         for source, record in prepared.items():
-            rows = events.get(source, [])
-            reverse = any(e.get("event") in ("UNDO_PREPARED", "UNDO_RESTORED", "UNDONE") for e in rows)
-            direction = "reverse" if reverse else "forward"
-            old = Path(record["dest"] if reverse else record["source"])
-            new = Path(record["source"] if reverse else record["dest"])
-            key = _migration_id(log, direction, old, new)
-            # The durable SQLite ledger is checked before any filesystem stat
-            # or SHA read. Normal startup therefore does not re-hash old media.
-            if db.has_path_migration(key):
-                report["already_applied"] += 1
-                continue
             try:
+                if not record.get("source") or not record.get("dest"):
+                    raise ValueError("organize PREPARED record 缺少來源或目的")
+                rows = events.get(source, [])
+                reverse = any(e.get("event") in ("UNDO_PREPARED", "UNDO_RESTORED", "UNDONE") for e in rows)
+                direction = "reverse" if reverse else "forward"
+                old = Path(record["dest"] if reverse else record["source"])
+                new = Path(record["source"] if reverse else record["dest"])
+                key = _migration_id(log, direction, old, new)
+                # Check the durable SQLite ledger before filesystem stat/SHA.
+                if db.has_path_migration(key):
+                    report["already_applied"] += 1
+                    continue
                 candidate = _reverse_candidate(record, rows) if reverse else _forward_candidate(record, rows)
                 if candidate is None:
                     continue
@@ -166,6 +175,12 @@ def reconcile_organize_catalog(db, logs_dir: Path | str) -> dict:
                     raise ValueError("organize journal migration direction mismatch")
                 if db.relocate_photo(old, new, migration_id=key, expected_sha256=digest):
                     report["migrated"] += 1
+                    outcome = db.get_path_migration_outcome(key)
+                    if outcome == "MERGED_DEST_METADATA":
+                        report["merged_conflicts"] += 1
+                    elif outcome == "ARCHIVED_DEST_CONFLICT":
+                        report["archived_conflicts"] += 1
+                        report["warnings"].append(f"{log.name}:{source}: 目的端舊索引已封存；原 Metadata 已保留，請後續核對封存紀錄。")
                 else:
                     report["no_metadata"] += 1
             except Exception as exc:
