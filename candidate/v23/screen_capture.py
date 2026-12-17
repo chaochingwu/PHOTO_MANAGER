@@ -19,7 +19,9 @@ PHOTO_MANAGER V2.3 Beta 10 — 螢幕擷取模組 (screen_capture.py)
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, asdict
 from datetime import datetime
@@ -419,11 +421,26 @@ class ScreenCaptureService:
             target_path = self.output_dir / f"capture_{stamp}.{ext}"
         out = Path(target_path)
         out.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(out):
+            raise FileExistsError(f"目的檔已存在，未覆寫：{out}")
         save_fmt = fmt.upper()
-        if save_fmt in ("JPG", "JPEG"):
-            image.convert("RGB").save(out, format="JPEG", quality=95)
-        else:
-            image.save(out, format=save_fmt)
+        # Encode and verify in a private same-volume staging directory.
+        # Publication MUST be atomic and no-clobber even after the early check.
+        with tempfile.TemporaryDirectory(prefix=".prismora-capture-", dir=out.parent) as work:
+            staged = Path(work) / "capture.tmp"
+            with staged.open("xb") as f:
+                if save_fmt in ("JPG", "JPEG"):
+                    image.convert("RGB").save(f, format="JPEG", quality=95)
+                else:
+                    image.save(f, format=save_fmt)
+                f.flush()
+                os.fsync(f.fileno())
+            with Image.open(staged) as probe:
+                probe.verify()
+            if os.name == "nt":
+                os.rename(staged, out)  # Windows rename refuses existing targets.
+            else:
+                os.link(staged, out)  # Atomic no-clobber; fail closed if unsupported.
         if self.last_capture is not None:
             self.last_capture.image_path = str(out.resolve())
         return out
@@ -563,18 +580,27 @@ if HAS_PYSIDE6:
         def on_save_image(self) -> None:
             if self._current_image is None:
                 return
-            saved = self.service.save_image(self._current_image, fmt="PNG")
+            try:
+                saved = self.service.save_image(self._current_image, fmt="PNG")
+            except Exception as exc:
+                QMessageBox.warning(self, "儲存失敗", str(exc))
+                return
             self.status_label.setText(f"已儲存：{saved}")
 
         def on_save_as_image(self) -> None:
             if self._current_image is None:
                 return
             path_str, _ = QFileDialog.getSaveFileName(
-                self, "另存新檔", str(self.service.output_dir / "capture.png"), "PNG (*.png);;JPG (*.jpg);;BMP (*.bmp)"
+                self, "另存新檔（不覆寫）", str(self.service.output_dir / "capture.png"), "PNG (*.png);;JPG (*.jpg);;BMP (*.bmp)",
+                options=QFileDialog.Option.DontConfirmOverwrite
             )
             if path_str:
                 ext = Path(path_str).suffix.lstrip(".") or "PNG"
-                saved = self.service.save_image(self._current_image, Path(path_str), fmt=ext)
+                try:
+                    saved = self.service.save_image(self._current_image, Path(path_str), fmt=ext)
+                except Exception as exc:
+                    QMessageBox.warning(self, "另存失敗", str(exc))
+                    return
                 self.status_label.setText(f"已另存新檔：{saved}")
 
         def on_open_editor_clicked(self) -> None:

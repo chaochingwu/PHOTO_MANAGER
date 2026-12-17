@@ -46,3 +46,49 @@ class CaptureSafety(unittest.TestCase):
                     svc.capture_region(rect)
             self.assertIsNone(svc.last_region_logical)
             self.assertIsNone(svc.last_capture)
+
+    def test_save_existing_destination_never_overwrites(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); svc=cap.ScreenCaptureService(root)
+            out=root/'existing.png'; out.write_bytes(b'original')
+            with self.assertRaises(FileExistsError):
+                svc.save_image(Image.new('RGB',(4,4)),out)
+            self.assertEqual(out.read_bytes(),b'original')
+            self.assertEqual(list(root.iterdir()),[out])
+
+    def test_save_collision_during_encoding_preserves_other_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); svc=cap.ScreenCaptureService(root)
+            out=root/'race.png'; original_save=Image.Image.save
+            def racing_save(img, fp, *args, **kwargs):
+                original_save(img,fp,*args,**kwargs)
+                out.write_bytes(b'external')
+            with patch.object(Image.Image,'save',racing_save):
+                with self.assertRaises(FileExistsError):
+                    svc.save_image(Image.new('RGB',(4,4)),out)
+            self.assertEqual(out.read_bytes(),b'external')
+            self.assertEqual(list(root.iterdir()),[out])
+
+    def test_encoding_failure_leaves_no_published_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); svc=cap.ScreenCaptureService(root)
+            out=root/'failed.png'
+            def failing_save(img,fp,*args,**kwargs):
+                fp.write(b'partial')
+                raise OSError('injected encoding error')
+            with patch.object(Image.Image,'save',failing_save):
+                with self.assertRaises(OSError):
+                    svc.save_image(Image.new('RGB',(4,4)),out)
+            self.assertFalse(out.exists())
+            self.assertEqual(list(root.iterdir()),[])
+
+    def test_save_valid_png_and_jpeg(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); svc=cap.ScreenCaptureService(root)
+            for name,fmt,expected in [('ok.png','PNG','PNG'),('ok.jpg','JPG','JPEG')]:
+                out=root/name
+                self.assertEqual(svc.save_image(Image.new('RGBA',(8,6)),out,fmt),out)
+                with Image.open(out) as img:
+                    self.assertEqual((img.format,img.size),(expected,(8,6)))
+                    img.verify()
+            self.assertEqual(sorted(p.name for p in root.iterdir()),['ok.jpg','ok.png'])
