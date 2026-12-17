@@ -234,8 +234,6 @@ class DuplicateRecovery:
                     checked_file(src,digest)
                     if db is not None:
                         db.relocate_photo(recovery,src,migration_id=record.get('migration_id',_migration_id(log,record))+":undo",expected_sha256=digest)
-                    if db is not None:
-                        db.relocate_photo(recovery,src,migration_id=record.get('migration_id',_migration_id(log,record))+":undo",expected_sha256=digest)
                     self._append(log,dict(record,event='RESTORED',restored_identity=identity))
                     count+=1
                     continue
@@ -250,6 +248,8 @@ class DuplicateRecovery:
                     native_move(temp,src,identity)
                     check_identity(src,identity)
                     checked_file(src,digest)
+                    if db is not None:
+                        db.relocate_photo(recovery,src,migration_id=record.get('migration_id',_migration_id(log,record))+":undo",expected_sha256=digest)
                     self._append(log,dict(record,event='RESTORED',restored_identity=identity))
                     count+=1
                     continue
