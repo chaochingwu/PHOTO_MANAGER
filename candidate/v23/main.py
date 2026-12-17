@@ -25,7 +25,7 @@ try:
     from pillow_heif import register_heif_opener
     register_heif_opener()
 except ImportError: pass
-from safe_file_engine import SafeFileEngine, compute_sha256
+from safe_file_engine import SafeFileEngine, SafetyError, compute_sha256
 from jpeg_metadata import normalized_date
 from capture_date_inplace import plan_dates, apply_dates
 from import_export import ImportExportManager, find_existing_imports, verify_existing_imports
@@ -1701,8 +1701,8 @@ class Browser(QMainWindow):
             logging.info('Dedup UI refresh begin: %d moved to recovery, %d retained',len(moved),len(errors))
             self._refresh_deleted_paths(removed)
             if not moved:self.selection_changed()
-            details='\\n'.join([f'{p.name}: {e}' for p,e in errors[:20]]+report['warnings'][:8])
-            QMessageBox.information(self,'重複檔案清理結果',f'已移入可復原區 {len(moved)} 個，保留未處理 {len(errors)} 個。'+('\\n'+details if details else ''))
+            details=chr(10).join([f'{p.name}: {e}' for p,e in errors[:20]]+report['warnings'][:8])
+            QMessageBox.information(self,'重複檔案清理結果',f'已移入可復原區 {len(moved)} 個，保留未處理 {len(errors)} 個。'+(chr(10)+details if details else ''))
             logging.info('Dedup result dialog closed')
         def failed():
             reconcile_after()
