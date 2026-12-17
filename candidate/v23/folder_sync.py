@@ -125,18 +125,58 @@ class FolderSyncManager:
         self._check_cancel(cancel)
         return result
 
+    def _casefold_path_conflict(self, root: Path, rel_path: str) -> bool:
+        """Detect exact or case-only destination collisions on every filesystem."""
+        current=Path(root)
+        parts=Path(rel_path).parts
+        for index,part in enumerate(parts):
+            if not current.exists():
+                return False
+            if not current.is_dir():
+                return True
+            matches=[entry for entry in current.iterdir() if entry.name.casefold()==part.casefold()]
+            if len(matches)>1:
+                return True
+            if not matches:
+                return False
+            entry=matches[0]
+            if entry.name!=part:
+                return True
+            if index<len(parts)-1 and not entry.is_dir():
+                return True
+            current=entry
+        return current.exists()
+
     def preview_supplement(self, *, cancel=None, progress=None):
         root_ids = self._root_ids()
         left = self._scan(self.source_dir, cancel=cancel, progress=progress, phase="比對左側資料夾")
         right = self._scan(self.dest_dir, cancel=cancel, progress=progress, phase="比對右側資料夾")
-        rows = []
-        for rel in sorted(left.keys() | right.keys()):
+        left_index={}
+        right_index={}
+        for rel,item in left.items():
+            left_index.setdefault(rel.casefold(),[]).append((rel,item))
+        for rel,item in right.items():
+            right_index.setdefault(rel.casefold(),[]).append((rel,item))
+        rows=[]
+        for key in sorted(left_index.keys()|right_index.keys()):
             self._check_cancel(cancel)
-            a, b = left.get(rel), right.get(rel)
-            if a and b:
-                rows.append((rel, "IDENTICAL" if a[1] == b[1] else "CONFLICT", a[1], b[1]))
+            left_items=left_index.get(key,[])
+            right_items=right_index.get(key,[])
+            names=sorted({rel for rel,_ in left_items+right_items})
+            if len(left_items)>1 or len(right_items)>1 or (left_items and right_items and left_items[0][0]!=right_items[0][0]):
+                display=names[0] if len(names)==1 else " / ".join(names)
+                lh=left_items[0][1][1] if left_items else None
+                rh=right_items[0][1][1] if right_items else None
+                rows.append((display,"CONFLICT",lh,rh))
+            elif left_items and right_items:
+                rel,a=left_items[0];_,b=right_items[0]
+                rows.append((rel,"IDENTICAL" if a[1]==b[1] else "CONFLICT",a[1],b[1]))
+            elif left_items:
+                rel,a=left_items[0]
+                rows.append((rel,"TO_RIGHT",a[1],None))
             else:
-                rows.append((rel, "TO_RIGHT" if a else "TO_LEFT", a[1] if a else None, b[1] if b else None))
+                rel,b=right_items[0]
+                rows.append((rel,"TO_LEFT",None,b[1]))
         if self._root_ids() != root_ids:
             raise RaceConditionError("Sync root changed during scan")
         self._check_cancel(cancel)
@@ -173,8 +213,8 @@ class FolderSyncManager:
             self._check_cancel(cancel)
             if self._root_ids() != root_ids:
                 raise RaceConditionError("Sync root changed during copy")
-            if compute_sha256(src, cancel=cancel) != digest or dst.exists():
-                raise RaceConditionError("File changed after preview")
+            if compute_sha256(src, cancel=cancel) != digest or self._casefold_path_conflict(dst_root,dst.relative_to(dst_root).as_posix()):
+                raise RaceConditionError("File changed or case-insensitive destination collision after preview")
             self._check_cancel(cancel)
             res = self.engine.safe_copy_or_overwrite(src, dst, allow_overwrite=False, expected_source_sha256=digest)
             batch.actions.append(SyncActionRecord(uuid.uuid4().hex, rel, "COPIED", str(src.resolve()), str(dst.resolve()), digest, dest_after_sha256=res["sha256"]))
