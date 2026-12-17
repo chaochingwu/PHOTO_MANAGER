@@ -33,3 +33,17 @@ class TestMove(unittest.TestCase):
         self.assertEqual(report['migrated'],1)
         self.assertTrue(self.db.get_photo(target)['favorite'])
         self.assertIsNone(self.db.get_photo(self.a))
+    def test_terminal_journal_failure_does_not_rollback_committed_move(self):
+        from unittest.mock import patch
+        import safe_move as module
+        target=self.dest/self.a.name
+        original=module._append
+        def fail_end(path,record):
+            if record.get('event')=='END':raise OSError('end marker disk error')
+            return original(path,record)
+        with patch.object(module,'_append',side_effect=fail_end):
+            done=move_files([self.a],self.dest,self.db,rename)
+        self.assertEqual(done,[(self.a,target)])
+        self.assertTrue(target.exists())
+        self.assertIsNotNone(self.db.get_photo(target))
+        self.assertIsNone(self.db.get_photo(self.a))

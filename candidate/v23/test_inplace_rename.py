@@ -129,3 +129,17 @@ class JournaledRenameRecovery(unittest.TestCase):
         ).fetchone()
         self.assertIsNotNone(archived)
         self.assertIn('stale',archived['tags_json'])
+    def test_terminal_journal_failure_does_not_rollback_committed_rename(self):
+        from unittest.mock import patch
+        import inplace_rename as module
+        target=self.p/'b.jpg'
+        original=module._append_journal
+        def fail_end(path,record):
+            if record.get('event')=='END':raise OSError('end marker disk error')
+            return original(path,record)
+        with patch.object(module,'_append_journal',side_effect=fail_end):
+            done=execute(plan_names([self.a],['b']),self.db,move)
+        self.assertEqual(done,[(self.a,target)])
+        self.assertTrue(target.exists())
+        self.assertIsNotNone(self.db.get_photo(target))
+        self.assertIsNone(self.db.get_photo(self.a))
