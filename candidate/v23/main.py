@@ -46,6 +46,7 @@ from naming_profiles import NamingProfiles, profile_namer, validate_profile
 from thumbnail_cache import ThumbnailCache
 from duplicate_recovery import DuplicateRecovery
 from organize import RecoverableOrganizer, preview_organize, in_recovery, select_organize_formats
+from organize_catalog import reconcile_organize_catalog as reconcile_organize_metadata
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
 STATE=Path(os.environ.get('LOCALAPPDATA',str(Path.home()/'.photo_manager')))/'PHOTO_MANAGER_V23'
@@ -1620,14 +1621,19 @@ class Browser(QMainWindow):
             progress[0]=('整理驗證',0,len(plan),'')
             def report(n,total,path):progress[0]=('照片重整',n,total,path)
             def preflight(n,total,path):progress[0]=('整理驗證',n,total,path)
+            def reconcile_after():
+                report=reconcile_organize_metadata(self.db,self.organizer.logs)
+                if report['warnings']:
+                    logging.error('Organizer metadata reconciliation warnings: %s',report['warnings'])
+                return report
             def finished(result):
                 log,rows=result
-                for row in rows:
-                    old=self.db.get_photo(row['source']);new=self.db.get_photo(row['dest'])
-                    if old and not new:self.db.batch_update([row['dest']],favorite=old['favorite'],rating=old['rating'],add_tags=old['tags'])
+                report=reconcile_after()
                 status='已停止' if cancel.is_set() else '完成'
-                QMessageBox.information(self,status,f'已整理 {len(rows)}/{len(plan)} 筆。可從復原整理還原原路徑。');self.open_folder(dst)
-            self._rename_work(lambda:self.organizer.execute(plan,cancel=cancel,progress=report,preflight_progress=preflight),finished,'照片重整中…',control=(cancel,progress))
+                message=f'已整理 {len(rows)}/{len(plan)} 筆。Metadata 遷移 {report["migrated"]} 筆；可從復原整理還原原路徑。'
+                if report['warnings']:message+='\\n部分 Metadata 尚待核對，原始紀錄已保留。'
+                QMessageBox.information(self,status,message);self.open_folder(dst)
+            self._rename_work(lambda:self.organizer.execute(plan,cancel=cancel,progress=report,preflight_progress=preflight),finished,'照片重整中…',control=(cancel,progress),failed=reconcile_after)
         self._rename_work(lambda:preview_organize(paths,dst,namer,in_place=in_place,number_conflicts=True,native=True,cancel=cancel,progress=report_plan),planned,'整理規劃中…',control=(cancel,progress))
     def undo_organize(self):
         logs=self.organizer.recent()
@@ -1635,7 +1641,14 @@ class Browser(QMainWindow):
         choices=[f'{datetime.datetime.fromtimestamp(p.stat().st_mtime):%Y-%m-%d %H:%M:%S}  {p.stem}' for p in logs]
         chosen,ok=QInputDialog.getItem(self,'還原整理前的檔名與位置','選擇操作紀錄',choices,0,False)
         if ok and QMessageBox.question(self,'復原確認','還原原路徑？已變更或有衝突的檔案會保留並停止。')==QMessageBox.StandardButton.Yes:
-            self.begin(lambda:self.organizer.undo(logs[choices.index(chosen)]),lambda rows:(QMessageBox.information(self,'復原結果',f'已復原 {len(rows)} 筆。'),self.open_folder(self.folder,False)))
+            def reconcile_after():
+                report=reconcile_organize_metadata(self.db,self.organizer.logs)
+                if report['warnings']:logging.error('Organizer undo metadata reconciliation warnings: %s',report['warnings'])
+            def done(rows):
+                reconcile_after()
+                QMessageBox.information(self,'復原結果',f'已復原 {len(rows)} 筆，Metadata 已同步核對。')
+                self.open_folder(self.folder,False)
+            self.begin(lambda:self.organizer.undo(logs[choices.index(chosen)]),done,cleanup=reconcile_after)
     def find_duplicates(self):
         from auto_dedup import media_scope,plan_duplicates,recycle_after_readers
         if self.busy:return
@@ -1965,6 +1978,9 @@ def main():
                     state=reconcile_archive(db,record['token'],protected=(STATE,))
                     if state=='MISSING_UNCONFIRMED':
                         QMessageBox.warning(None,'回收狀態未確認','原資料夾不存在；索引已保留於封存。請檢查 Windows 回收筒及原磁碟。'+chr(10)+record['source'])
+            organize_report=reconcile_organize_metadata(db,STATE/'operations'/'organize_history')
+            if organize_report['warnings']:
+                QMessageBox.warning(None,'照片 Metadata 復原待核對','部分整理紀錄無法安全自動對帳；所有原始檔與資料庫紀錄均保留。請勿清空復原區。'+chr(10)+chr(10)+'\\n'.join(organize_report['warnings'][:8]))
     except Exception as exc:
         QMessageBox.critical(None,'安全復原停止',str(exc))
         return 1

@@ -1,0 +1,162 @@
+"""Crash-safe reconciliation of organizer file journals into SQLite metadata."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+from organize import checked_file, check_identity, file_identity, in_recovery
+from takeout import reject_links
+
+
+def _migration_id(log: Path, direction: str, old: Path, new: Path) -> str:
+    raw = "\\0".join((log.name, direction, str(old), str(new)))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _read_log(log: Path):
+    records = []
+    for number, line in enumerate(log.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except Exception as exc:
+            raise ValueError(f"{log.name}:{number} journal JSON 損毀") from exc
+        if not isinstance(item, dict):
+            raise ValueError(f"{log.name}:{number} journal record 非物件")
+        records.append(item)
+    return records
+
+
+def _same_identity(path: Path, expected) -> bool:
+    try:
+        check_identity(path, expected)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _forward_candidate(record, events):
+    src = reject_links(Path(record["source"]))
+    dst = reject_links(Path(record["dest"]))
+    if in_recovery(src) or in_recovery(dst):
+        raise ValueError("organize journal 指向復原區外的非法路徑")
+    if src.exists() or not dst.exists():
+        return None
+
+    moved = next((e for e in reversed(events) if e.get("event") == "MOVED"), None)
+    if record.get("mode") == "native":
+        identity = (moved or record).get("dest_identity") or record.get("identity")
+        if not identity or not _same_identity(dst, identity):
+            return None
+        return src, dst, None
+
+    recovery = reject_links(Path(record["recovery"]))
+    if not in_recovery(recovery):
+        raise ValueError("跨磁碟整理的 recovery 路徑不合法")
+    digest = record.get("sha256")
+    if not digest:
+        return None
+    if moved:
+        expected_dest = moved.get("dest_identity")
+        if expected_dest:
+            if not _same_identity(dst, expected_dest):
+                return None
+        else:
+            checked_file(dst, digest)
+    else:
+        # PREPARED without MOVED can be the crash window after source rename.
+        # Require both retained recovery original and published destination.
+        if not recovery.exists():
+            return None
+        checked_file(dst, digest)
+        checked_file(recovery, digest)
+    return src, dst, digest
+
+
+def _reverse_candidate(record, events):
+    src = reject_links(Path(record["source"]))
+    dst = reject_links(Path(record["dest"]))
+    if in_recovery(src) or in_recovery(dst):
+        raise ValueError("organize undo journal 路徑不合法")
+    restored = next((e for e in reversed(events) if e.get("event") == "UNDO_RESTORED"), None)
+    undone = next((e for e in reversed(events) if e.get("event") == "UNDONE"), None)
+    undo_park = next((e for e in reversed(events) if e.get("event") == "UNDO_PARK"), None)
+    undo_prepared = any(e.get("event") == "UNDO_PREPARED" for e in events)
+
+    if record.get("mode") == "native":
+        if not (restored or undone or undo_prepared):
+            return None
+        if not src.exists() or dst.exists():
+            return None
+        identity = record.get("identity")
+        if not identity or not _same_identity(src, identity):
+            return None
+        return dst, src, None
+
+    if restored:
+        expected = restored.get("restored_identity")
+        if not expected or not _same_identity(src, expected):
+            return None
+        return dst, src, record.get("sha256")
+
+    # Legacy journals did not persist restored_identity. Only a completed
+    # UNDONE/park operation with both files hash-verified can be reconciled.
+    if undone and undo_park and src.exists() and not dst.exists():
+        parked_value = undone.get("parked") or undo_park.get("parked")
+        if not parked_value:
+            return None
+        parked = reject_links(Path(parked_value))
+        digest = record.get("sha256")
+        if not digest:
+            return None
+        checked_file(src, digest)
+        checked_file(parked, digest)
+        return dst, src, digest
+    return None
+
+
+def reconcile_organize_catalog(db, logs_dir: Path | str) -> dict:
+    """Apply verified forward/reverse path migrations once, on the DB-owning thread.
+
+    Uncertain file states are left untouched and returned as warnings. Each DB
+    migration and its idempotency ledger entry share one SQLite transaction.
+    """
+    root = Path(logs_dir)
+    report = {"migrated": 0, "no_metadata": 0, "already_applied": 0, "warnings": []}
+    if not root.exists():
+        return report
+    for log in sorted(root.glob("*.jsonl")):
+        try:
+            records = _read_log(log)
+            prepared = {}
+            events = {}
+            for item in records:
+                source = item.get("source")
+                event = item.get("event")
+                if not source or not event:
+                    continue
+                if event == "PREPARED":
+                    prepared[source] = item
+                else:
+                    events.setdefault(source, []).append(item)
+            for source, record in prepared.items():
+                rows = events.get(source, [])
+                reverse = any(e.get("event") in ("UNDO_RESTORED", "UNDONE") for e in rows)
+                candidate = _reverse_candidate(record, rows) if reverse else _forward_candidate(record, rows)
+                if candidate is None:
+                    continue
+                old, new, digest = candidate
+                direction = "reverse" if reverse else "forward"
+                key = _migration_id(log, direction, old, new)
+                if db.has_path_migration(key):
+                    report["already_applied"] += 1
+                    continue
+                if db.relocate_photo(old, new, migration_id=key, expected_sha256=digest):
+                    report["migrated"] += 1
+                else:
+                    report["no_metadata"] += 1
+        except Exception as exc:
+            report["warnings"].append(f"{log.name}: {exc}")
+    return report

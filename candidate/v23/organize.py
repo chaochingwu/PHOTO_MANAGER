@@ -183,7 +183,7 @@ class RecoverableOrganizer:
                 record={'source':str(a.source),'dest':str(a.dest),'identity':a.identity,'mode':'native'}
                 self._append(log,dict(record,event='PREPARED'))
                 native_move(a.source,a.dest,a.identity)
-                self._append(log,dict(record,event='MOVED')); completed.append(record)
+                self._append(log,dict(record,event='MOVED',dest_identity=file_identity(a.dest))); completed.append(record)
                 if progress is not None: progress(i+1,len(plan),a.source)
                 continue
             # Verified new copy before changing the original name.
@@ -198,7 +198,7 @@ class RecoverableOrganizer:
             # No unlink of any original, even in the event of a race.
             os.rename(a.source,recovery)
             checked_file(recovery,a.sha256); checked_file(a.dest,a.sha256)
-            self._append(log,dict(record,event='MOVED')); completed.append(record)
+            self._append(log,dict(record,event='MOVED',dest_identity=file_identity(a.dest),recovery_identity=file_identity(recovery))); completed.append(record)
             if progress is not None: progress(i+1,len(plan),a.source)
         self._append(log,{'event':'END','count':len(completed)})
         return log,completed
