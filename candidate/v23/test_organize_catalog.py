@@ -152,7 +152,7 @@ class OrganizeCatalogTests(unittest.TestCase):
         self.assertIsNotNone(archived)
         self.assertEqual(json.loads(archived["tags_json"]), ["stale-destination-tag"])
         self.assertEqual(archived["sha256"], "0" * 64)
-        self.assertFalse(report["warnings"])
+        self.assertTrue(any("封存" in warning for warning in report["warnings"]))
 
 
 if __name__ == "__main__":
