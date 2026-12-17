@@ -1317,11 +1317,19 @@ class Browser(QMainWindow):
             def commit():
                 with CatalogDatabase(db_path) as db:
                     return execute_rename(pairs,db)
+            def reconcile_after():
+                report=reconcile_organize_metadata(self.db,STATE/'catalog_path_history')
+                if report['warnings']:logging.error('In-place rename catalog reconciliation warnings: %s',report['warnings'])
+                return report
             def finished(done):
+                report=reconcile_after()
                 self.last_rename=[] if undo else done
                 self._refresh_renamed_paths(done)
-                self.statusBar().showMessage(f'已原地改名 {len(done):,} 個檔案',5000)
-            self._rename_work(commit,finished,'正在原地改名，請勿拔除磁碟…')
+                self.statusBar().showMessage(f'已原地改名 {len(done):,} 個檔案；Metadata 遷移 {report["migrated"]:,} 筆',5000)
+            def failed():
+                reconcile_after()
+                self.open_folder(self.folder,False)
+            self._rename_work(commit,finished,'正在原地改名，請勿拔除磁碟…',failed=failed)
         self._rename_work(lambda:plan_names(paths,stems),prepared,'正在檢查檔名…')
     def _refresh_renamed_paths(self,pairs):
         remap={str(a):str(b) for a,b in pairs}
@@ -1983,8 +1991,10 @@ def main():
                     if state=='MISSING_UNCONFIRMED':
                         QMessageBox.warning(None,'回收狀態未確認','原資料夾不存在；索引已保留於封存。請檢查 Windows 回收筒及原磁碟。'+chr(10)+record['source'])
             organize_report=reconcile_organize_metadata(db,STATE/'operations'/'organize_history')
-            if organize_report['warnings']:
-                QMessageBox.warning(None,'照片 Metadata 復原待核對','部分整理紀錄無法安全自動對帳；所有原始檔與資料庫紀錄均保留。請勿清空復原區。'+chr(10)+chr(10)+chr(10).join(organize_report['warnings'][:8]))
+            path_report=reconcile_organize_metadata(db,STATE/'catalog_path_history')
+            startup_warnings=organize_report['warnings']+path_report['warnings']
+            if startup_warnings:
+                QMessageBox.warning(None,'照片 Metadata 復原待核對','部分整理／改名／移動紀錄無法安全自動對帳；所有原始檔與資料庫紀錄均保留。請勿清空復原區。'+chr(10)+chr(10)+chr(10).join(startup_warnings[:8]))
     except Exception as exc:
         QMessageBox.critical(None,'安全復原停止',str(exc))
         return 1

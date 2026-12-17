@@ -1,6 +1,8 @@
-"""Same-directory, no-overwrite rename with catalog transaction. Windows only execution."""
-
-import os, re
+"""Same-directory, no-overwrite rename with durable file/catalog journal."""
+import json
+import os
+import re
+import uuid
 from pathlib import Path
 
 _RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
@@ -41,35 +43,69 @@ def plan_names(paths, stems):
     return pairs
 
 
+def _append_journal(path, record):
+    with Path(path).open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, ensure_ascii=False, default=str) + "\\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def execute(pairs, db, move=None):
+    pairs = tuple((Path(src), Path(dst)) for src, dst in pairs)
+    if not pairs:
+        return []
     if move is None:
         if os.name != "nt":
             raise RuntimeError("僅支援 Windows 原地改名")
-        move = os.rename  # Windows fails if destination exists
+        move = os.rename
+    from organize import file_identity, check_identity
+
+    journal_dir = Path(db.db_path).parent / "catalog_path_history"
+    journal_dir.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex
+    log = journal_dir / (token + ".jsonl")
+    _append_journal(log, {"event": "START", "id": token, "count": len(pairs)})
     done = []
     try:
         with db.transaction() as conn:
-            for src, dst in pairs:
+            for index, (src, dst) in enumerate(pairs):
                 if src.parent != dst.parent or src.suffix != dst.suffix:
                     raise ValueError("不可移動或變更副檔名")
-                old, new = db._norm_path(src), db._norm_path(dst)
-                if conn.execute(
-                    "SELECT 1 FROM photos WHERE file_path=?", (new,)
-                ).fetchone():
-                    raise ValueError("目的索引已存在：" + new)
+                identity = file_identity(src)
+                if dst.exists() or dst.is_symlink():
+                    raise FileExistsError(str(dst))
+                migration_id = f"{token}:{index}"
+                record = {
+                    "source": str(src.resolve()),
+                    "dest": str(dst.resolve()),
+                    "identity": identity,
+                    "mode": "native",
+                    "migration_id": migration_id,
+                }
+                _append_journal(log, dict(record, event="PREPARED"))
                 move(src, dst)
-                done.append((src, dst))
-                conn.execute(
-                    "UPDATE photos SET file_path=? WHERE file_path=?", (new, old)
+                done.append((src, dst, record))
+                check_identity(dst, identity)
+                _append_journal(log, dict(record, event="MOVED", dest_identity=file_identity(dst)))
+                db._relocate_photo_in_tx(
+                    conn, db._norm_path(src), db._norm_path(dst), migration_id
                 )
+        _append_journal(log, {"event": "END", "count": len(done)})
     except Exception as exc:
         failures = []
-        for src, dst in reversed(done):
+        for src, dst, record in reversed(done):
             try:
+                _append_journal(log, dict(record, event="UNDO_PREPARED"))
                 move(dst, src)
+                check_identity(src, record["identity"])
+                _append_journal(log, dict(record, event="UNDONE"))
             except Exception as err:
-                failures.append(str(err))
+                failures.append(f"{dst} -> {src}: {err}")
         if failures:
-            raise RuntimeError("部分復原失敗：" + "; ".join(failures)) from exc
+            raise RuntimeError(
+                "部分復原失敗；請保留檔案及 catalog_path_history Journal："
+                + "; ".join(failures)
+            ) from exc
+        _append_journal(log, {"event": "ROLLED_BACK", "count": len(done)})
         raise
-    return done
+    return [(src, dst) for src, dst, _ in done]
