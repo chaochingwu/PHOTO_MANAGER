@@ -195,3 +195,14 @@ if __name__ == "__main__":
             (str(new.resolve()),),
         ).fetchone()
         self.assertEqual(json.loads(archived["tags_json"]), ["destination-tag"])
+    def test_replay_skips_filesystem_hash_and_identity_checks(self):
+        old = self.source / "old.jpg"
+        self.add_photo(old)
+        log, rows = self.organizer.execute(self.make_plan(old, native=False))
+        first = reconcile_organize_catalog(self.db, self.organizer.logs)
+        self.assertEqual(first["migrated"], 1)
+        import organize_catalog as module
+        with patch.object(module, "check_identity", side_effect=AssertionError("must not restat an applied migration")), patch.object(module, "checked_file", side_effect=AssertionError("must not rehash an applied migration")):
+            second = reconcile_organize_catalog(self.db, self.organizer.logs)
+        self.assertGreaterEqual(second["already_applied"], 1)
+        self.assertFalse(second["warnings"])

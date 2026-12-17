@@ -131,33 +131,43 @@ def reconcile_organize_catalog(db, logs_dir: Path | str) -> dict:
     for log in sorted(root.glob("*.jsonl")):
         try:
             records = _read_log(log)
-            prepared = {}
-            events = {}
-            for item in records:
-                source = item.get("source")
-                event = item.get("event")
-                if not source or not event:
-                    continue
-                if event == "PREPARED":
-                    prepared[source] = item
-                else:
-                    events.setdefault(source, []).append(item)
-            for source, record in prepared.items():
-                rows = events.get(source, [])
-                reverse = any(e.get("event") in ("UNDO_PREPARED", "UNDO_RESTORED", "UNDONE") for e in rows)
+        except Exception as exc:
+            report["warnings"].append(f"{log.name}: {exc}")
+            continue
+        prepared = {}
+        events = {}
+        for item in records:
+            source = item.get("source")
+            event = item.get("event")
+            if not source or not event:
+                continue
+            if event == "PREPARED":
+                prepared[source] = item
+            else:
+                events.setdefault(source, []).append(item)
+        for source, record in prepared.items():
+            rows = events.get(source, [])
+            reverse = any(e.get("event") in ("UNDO_PREPARED", "UNDO_RESTORED", "UNDONE") for e in rows)
+            direction = "reverse" if reverse else "forward"
+            old = Path(record["dest"] if reverse else record["source"])
+            new = Path(record["source"] if reverse else record["dest"])
+            key = _migration_id(log, direction, old, new)
+            # The durable SQLite ledger is checked before any filesystem stat
+            # or SHA read. Normal startup therefore does not re-hash old media.
+            if db.has_path_migration(key):
+                report["already_applied"] += 1
+                continue
+            try:
                 candidate = _reverse_candidate(record, rows) if reverse else _forward_candidate(record, rows)
                 if candidate is None:
                     continue
-                old, new, digest = candidate
-                direction = "reverse" if reverse else "forward"
-                key = _migration_id(log, direction, old, new)
-                if db.has_path_migration(key):
-                    report["already_applied"] += 1
-                    continue
+                candidate_old, candidate_new, digest = candidate
+                if candidate_old != old or candidate_new != new:
+                    raise ValueError("organize journal migration direction mismatch")
                 if db.relocate_photo(old, new, migration_id=key, expected_sha256=digest):
                     report["migrated"] += 1
                 else:
                     report["no_metadata"] += 1
-        except Exception as exc:
-            report["warnings"].append(f"{log.name}: {exc}")
+            except Exception as exc:
+                report["warnings"].append(f"{log.name}:{source}: {exc}")
     return report
