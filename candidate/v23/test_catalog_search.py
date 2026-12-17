@@ -1,4 +1,7 @@
 import hashlib
+import os
+from unittest.mock import patch
+from safe_file_engine import SafetyError
 import tempfile
 import threading
 import unittest
@@ -48,7 +51,7 @@ class CatalogSearchTest(unittest.TestCase):
         self.db.batch_update([missing,internal,recovery],add_tags=['美女'])
         before={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in (self.a,self.b,self.c,self.d,internal,recovery)}
         paths,stats,unavailable=scan_tag_catalog(self.db.db_path,'美女',{'.jpg'},self.state)
-        self.assertEqual(set(paths),{self.a,self.b});self.assertEqual(set(stats),set(map(str,paths)));self.assertEqual(unavailable,3)
+        self.assertEqual(set(paths),{self.a.resolve(),self.b.resolve()});self.assertEqual(set(stats),set(map(str,paths)));self.assertEqual(unavailable,3)
         self.assertEqual(before,{p:hashlib.sha256(p.read_bytes()).hexdigest() for p in before})
         self.assertEqual(len(tag_paths(self.db.conn,'美女')),5)
     def test_global_cancel(self):
@@ -59,6 +62,48 @@ class CatalogSearchTest(unittest.TestCase):
         try:original.symlink_to(new,target_is_directory=True)
         except OSError:self.skipTest('symlink unavailable')
         paths,_,unavailable=scan_tag_catalog(self.db.db_path,'美女',{'.jpg'},self.state)
-        self.assertEqual(paths,[self.a]);self.assertEqual(unavailable,1)
+        self.assertEqual(paths,[self.a.resolve()]);self.assertEqual(unavailable,1)
+
+    def test_scanned_parent_cache_is_scoped_and_matches_catalogue(self):
+        parents={};keys=matching_keys(self.db.conn,'美女')
+        self.assertIn(path_key(self.a,scanned_parents=parents),keys)
+        self.assertIn(path_key(self.b,scanned_parents=parents),keys)
+        self.assertNotIn(path_key(self.d,scanned_parents=parents),keys)
+        self.assertEqual(len(parents),2)
+        self.assertTrue(file_matches(self.a,search_text('美女'),keys,scanned_parents=parents))
+    def test_empty_tag_keys_and_catalogue_reads_do_not_resolve_paths(self):
+        with patch.object(type(self.root),'resolve',side_effect=AssertionError('unexpected resolve')):
+            self.assertFalse(file_matches(self.a,'不存在',set()))
+            self.assertEqual(len(matching_keys(self.db.conn,'美女')),2)
+            self.assertEqual(len(favorite_paths(self.db.conn)),2)
+    def test_protected_root_link_fails_closed(self):
+        alias=self.root/'alias-state'
+        try:alias.symlink_to(self.state,target_is_directory=True)
+        except OSError:self.skipTest('symlink unavailable')
+        with self.assertRaises(SafetyError):
+            scan_tag_catalog(self.db.db_path,'美女',{'.jpg'},alias)
+    @unittest.skipUnless(os.name=='nt','Windows 8.3 alias test')
+    def test_windows_short_alias_matches_and_excludes_protected(self):
+        import ctypes
+        from ctypes import wintypes
+        fn=ctypes.WinDLL('kernel32',use_last_error=True).GetShortPathNameW
+        fn.argtypes=[wintypes.LPCWSTR,wintypes.LPWSTR,wintypes.DWORD]
+        fn.restype=wintypes.DWORD
+        def short(p):
+            long=str(p.resolve());size=fn(long,None,0)
+            if not size:self.skipTest('8.3 alias not available')
+            buf=ctypes.create_unicode_buffer(size)
+            if not fn(long,buf,size):self.skipTest('8.3 alias not available')
+            return Path(buf.value)
+        alias=short(self.state)
+        if str(alias).casefold()==str(self.state.resolve()).casefold():
+            self.skipTest('filesystem did not provide a distinct short name')
+        internal=self.state/'internal.jpg';internal.write_bytes(b'internal')
+        self.db.batch_update([internal],add_tags=['美女'])
+        self.assertEqual(path_key(short(self.a)),path_key(self.a.resolve()))
+        self.assertIn(path_key(short(self.a)),matching_keys(self.db.conn,'美女'))
+        paths,_,unavailable=scan_tag_catalog(self.db.db_path,'美女',{'.jpg'},alias)
+        self.assertEqual(set(paths),{self.a.resolve(),self.b.resolve()})
+        self.assertEqual(unavailable,1)
 
 if __name__=='__main__':unittest.main()

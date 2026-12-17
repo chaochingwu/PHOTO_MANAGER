@@ -20,10 +20,28 @@ def split_tags(value):
     return list(dict.fromkeys(t.strip() for t in re.split('[,，、]', value) if t.strip()))
 
 
-def path_key(path):
-    # The catalogue contains resolved absolute paths. Browse scans already reject
-    # linked/reparse directories. No per-item filesystem access is needed here.
+def _lexical_key(path):
     return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def path_key(path, *, scanned_parents=None):
+    """Match CatalogDatabase's resolved path identity, including Windows 8.3 aliases.
+
+    For names obtained from directory enumeration, callers may use a fresh
+    per-refresh parent cache. Never use that cache for safety/containment checks.
+    Stored catalogue paths are already resolved; query keys remain lexical so
+    offline drives are not probed during SQL filtering.
+    """
+    p = Path(path).absolute()
+    try:
+        if scanned_parents is None:
+            return _lexical_key(p.resolve())
+        parent = p.parent
+        if parent not in scanned_parents:
+            scanned_parents[parent] = parent.resolve()
+        return _lexical_key(scanned_parents[parent] / p.name)
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def tag_paths(conn, query):
@@ -42,15 +60,16 @@ def tag_paths(conn, query):
 
 
 def favorite_paths(conn):
-    return {path_key(r[0]) for r in conn.execute('SELECT file_path FROM photos WHERE favorite=1')}
+    return {_lexical_key(r[0]) for r in conn.execute('SELECT file_path FROM photos WHERE favorite=1')}
 
 
 def matching_keys(conn, query):
-    return {path_key(p) for p in tag_paths(conn, query)}
+    return {_lexical_key(p) for p in tag_paths(conn, query)}
 
 
-def file_matches(path, term, tagged_keys):
-    return not term or term in search_text(Path(path).name) or path_key(path) in tagged_keys
+def file_matches(path, term, tagged_keys, *, scanned_parents=None):
+    return (not term or term in search_text(Path(path).name)
+            or bool(tagged_keys and path_key(path, scanned_parents=scanned_parents) in tagged_keys))
 
 
 def scan_tag_catalog(db_path, query, extensions, protected, cancel=None):
@@ -62,7 +81,10 @@ def scan_tag_catalog(db_path, query, extensions, protected, cancel=None):
         return [], {}, 0
     with closing(sqlite3.connect(Path(db_path).resolve().as_uri()+'?mode=ro', uri=True)) as conn:
         candidates = tag_paths(conn, query)
-    root = Path(protected).absolute()
+    # Compare resolved identities, not raw spellings; fail closed if the
+    # protected root cannot be validated. Reject links before resolving.
+    root = reject_links(protected).resolve(strict=True)
+    reject_links(root)
     extensions = set(extensions)
     paths, stats, unavailable = [], {}, 0
     for raw in candidates:
@@ -73,14 +95,19 @@ def scan_tag_catalog(db_path, query, extensions, protected, cancel=None):
             continue
         try:
             p = reject_links(p)
-            if in_recovery(p) or path_key(root) in {path_key(x) for x in (p,*p.parents)}:
+            if in_recovery(p):
+                unavailable += 1
+                continue
+            p = p.resolve(strict=True)
+            reject_links(p)
+            if in_recovery(p) or p == root or root in p.parents:
                 unavailable += 1
                 continue
             st = p.stat()
             if not stat.S_ISREG(st.st_mode):
                 unavailable += 1
                 continue
-        except (OSError, SafetyError, ValueError):
+        except (OSError, SafetyError, RuntimeError, ValueError):
             unavailable += 1
             continue
         paths.append(p)

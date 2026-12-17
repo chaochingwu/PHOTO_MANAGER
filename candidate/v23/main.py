@@ -959,11 +959,14 @@ class Browser(QMainWindow):
             mode=getattr(self,'sort_mode','name')
             def modified(p):return self.file_stats.get(str(p),(0,0))[1]
             ordered=sorted(self.paths,key=modified if mode=='modified' else lambda p:p.name.casefold(),reverse=mode in ('modified','name_desc'))
+            # Gallery paths are enumerated names or resolved catalogue rows.
+            # Resolve each parent once per refresh; no stale global path cache.
+            search_parents={}
             for p in ordered:
                 if self.ext_filter is not None and p.suffix.lower() not in self.ext_filter:continue
-                if favorites is not None and path_key(p) not in favorites:continue
-                if self.catalog_search and (not term or path_key(p) not in tagged):continue
-                if not self.catalog_search and not file_matches(p,term,tagged):continue
+                if favorites is not None and path_key(p,scanned_parents=search_parents) not in favorites:continue
+                if self.catalog_search and (not term or path_key(p,scanned_parents=search_parents) not in tagged):continue
+                if not self.catalog_search and not file_matches(p,term,tagged,scanned_parents=search_parents):continue
                 item=QListWidgetItem(p.name); item.setData(Qt.ItemDataRole.UserRole,str(p)); item.setToolTip(str(p));icon=cached.get(str(p))
                 self.gallery.addItem(item)
                 if icon is not None:
