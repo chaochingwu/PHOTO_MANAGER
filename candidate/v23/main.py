@@ -44,7 +44,7 @@ from naming import NamingPresets
 from rule_editor import RuleEditor
 from naming_profiles import NamingProfiles, profile_namer, validate_profile
 from thumbnail_cache import ThumbnailCache
-from duplicate_recovery import DuplicateRecovery
+from duplicate_recovery import DuplicateRecovery, reconcile_duplicate_metadata
 from organize import RecoverableOrganizer, preview_organize, in_recovery, select_organize_formats
 from organize_catalog import reconcile_organize_catalog as reconcile_organize_metadata
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
@@ -1662,52 +1662,65 @@ class Browser(QMainWindow):
                 self.open_folder(self.folder,False)
             self.begin(lambda:self.organizer.undo(logs[choices.index(chosen)]),done,cleanup=reconcile_after)
     def find_duplicates(self):
-        from auto_dedup import media_scope,plan_duplicates,recycle_after_readers
+        from auto_dedup import media_scope,plan_duplicates
         if self.busy:return
-        if os.name!='nt':return self.error('僅支援 Windows 資源回收筒')
-        from recycle_backend import recycle_only
         visible=([Path(self.detail_proxy.index(i,0).data(Qt.ItemDataRole.UserRole)) for i in range(self.detail_proxy.rowCount())] if self.details_active() else [Path(self.gallery.item(i).data(Qt.ItemDataRole.UserRole)) for i in range(self.gallery.count()) if not self.gallery.item(i).isHidden()])
         paths=media_scope(visible,self.selected())
         if not paths:return self.error('目前範圍沒有可比對的照片或影片')
         def ready(plan):
             if not plan:return QMessageBox.information(self,'重複照片','沒有可安全單檔回收的重複媒體；Live Photo 配對檔保留。')
-            # Every proposed recycle path must be reviewable in the existing
-            # bounded preview. Never approve unseen rows beyond its limit.
             batch=plan[:1000]
-            notice=f'本次僅回收下列 {len(batch):,} 個媒體檔，每組保留指定檔案。Live Photo 配對檔保留，不會單獨回收。'
+            notice=f'本次僅將下列 {len(batch):,} 個重複媒體移入 PRISMORA 可復原區；每組保留指定檔案。Live Photo 配對檔不會單獨移除。'
             if len(plan)>len(batch):notice+=f'其餘 {len(plan)-len(batch):,} 個本次不處理；可重新檢查。'
-            if not self.preview(['將回收的檔案','保留的檔案'],[(p,keep) for p,keep,_ in batch],'重複媒體回收預覽',notice):return
-            if QMessageBox.question(self,'自動清理重複檔案',f'確定將預覽中 {len(batch)} 個重複媒體檔移至資源回收筒？',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
-            self._execute_duplicate_plan(batch,recycle_only,recycle_after_readers)
+            if not self.preview(['將移入可復原區的檔案','保留的檔案'],[(p,keep) for p,keep,_ in batch],'重複媒體回收預覽',notice):return
+            if QMessageBox.question(self,'自動清理重複檔案',f'確定將預覽中 {len(batch)} 個重複媒體移入 PRISMORA 可復原區？可使用「復原重複照片」還原原路徑。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+            self._execute_duplicate_plan(batch)
         cancel=threading.Event();progress=[(0,0,None)]
         def report(n,total,path):progress[0]=(n,total,path)
         self._rename_work(lambda:plan_duplicates(paths,self.folder,cancel=cancel,progress=report),lambda plan:ready(plan) if not cancel.is_set() else None,'正在比對重複檔案…',control=(cancel,progress))
-    def _execute_duplicate_plan(self,plan,trash,execute=None):
+    def _execute_duplicate_plan(self,plan,trash=None,execute=None):
         if self.busy:return self.error('已有操作正在執行')
-        if execute is None:
-            from auto_dedup import recycle_after_readers as execute
         from auto_dedup import recycle_with_display_aliases
         plan=tuple(plan);displayed=tuple(self.paths)
         self._quiesce_recycle_readers()
         cancel=threading.Event();progress=[(0,len(plan),None)]
         def report(n,total,path):progress[0]=(n,total,path)
+        def execute_recoverable(actions,_trash,wait_for_readers,*,cancel=None,progress=None):
+            if not wait_for_readers(15000):
+                raise SafetyError('媒體讀取工作未能安全停止，取消重複檔案操作')
+            with CatalogDatabase(self.db.db_path) as worker_db:
+                _,moved,errors=self.duplicates.execute(actions,db=worker_db,cancel=cancel,progress=progress)
+            return moved,errors
+        def reconcile_after():
+            report=reconcile_duplicate_metadata(self.db,self.duplicates.logs)
+            if report['warnings']:logging.error('Duplicate metadata reconciliation warnings: %s',report['warnings'])
+            return report
         def done(result):
             moved,errors,removed=result
-            logging.info('Dedup UI refresh begin: %d recycled, %d retained',len(moved),len(errors))
+            report=reconcile_after()
+            logging.info('Dedup UI refresh begin: %d moved to recovery, %d retained',len(moved),len(errors))
             self._refresh_deleted_paths(removed)
             if not moved:self.selection_changed()
-            logging.info('Dedup UI refresh complete')
-            details='\n'.join(f'{p.name}: {e}' for p,e in errors[:20])
-            QMessageBox.information(self,'重複檔案清理結果',f'已回收 {len(moved)} 個，保留未處理 {len(errors)} 個。'+('\n'+details if details else ''))
+            details='\\n'.join([f'{p.name}: {e}' for p,e in errors[:20]]+report['warnings'][:8])
+            QMessageBox.information(self,'重複檔案清理結果',f'已移入可復原區 {len(moved)} 個，保留未處理 {len(errors)} 個。'+('\\n'+details if details else ''))
             logging.info('Dedup result dialog closed')
-        self._rename_work(lambda:recycle_with_display_aliases(plan,displayed,execute,trash,self.media_pool.waitForDone,cancel=cancel,progress=report),done,'正在清理重複檔案…',control=(cancel,progress),failed=self.selection_changed)
+        def failed():
+            reconcile_after()
+            self.open_folder(self.folder,False)
+        self._rename_work(lambda:recycle_with_display_aliases(plan,displayed,execute_recoverable,None,self.media_pool.waitForDone,cancel=cancel,progress=report),done,'正在移入重複檔案可復原區…',control=(cancel,progress),failed=failed)
     def undo_duplicates(self):
         logs=self.duplicates.recent()
         if not logs:return self.error('沒有重複照片清除紀錄')
         choices=[f'{datetime.datetime.fromtimestamp(p.stat().st_mtime):%Y-%m-%d %H:%M:%S}  {p.stem}' for p in logs]
         name,ok=QInputDialog.getItem(self,'復原重複照片','選擇操作紀錄',choices,0,False)
         if ok and QMessageBox.question(self,'復原確認','還原原路徑？同名衝突時停止，不覆寫。')==QMessageBox.StandardButton.Yes:
-            self.begin(lambda:self.duplicates.undo(logs[choices.index(name)]),lambda n:(QMessageBox.information(self,'復原結果',f'已復原 {n} 筆'),self.open_folder(self.folder,False)))
+            def done(n):
+                report=reconcile_duplicate_metadata(self.db,self.duplicates.logs)
+                message=f'已復原 {n} 筆。'
+                if report['warnings']:message+='\\n'+ '\\n'.join(report['warnings'][:8])
+                QMessageBox.information(self,'復原結果',message)
+                self.open_folder(self.folder,False)
+            self.begin(lambda:self.duplicates.undo(logs[choices.index(name)]),done)
     def import_iphone(self):
         if os.name!='nt':return self.error('iPhone USB 匯入僅支援 Windows')
         cancel=threading.Event();progress=[('偵測 iPhone',0,0,'')]
@@ -1992,7 +2005,8 @@ def main():
                         QMessageBox.warning(None,'回收狀態未確認','原資料夾不存在；索引已保留於封存。請檢查 Windows 回收筒及原磁碟。'+chr(10)+record['source'])
             organize_report=reconcile_organize_metadata(db,STATE/'operations'/'organize_history')
             path_report=reconcile_organize_metadata(db,STATE/'catalog_path_history')
-            startup_warnings=organize_report['warnings']+path_report['warnings']
+            duplicate_report=reconcile_duplicate_metadata(db,STATE/'operations'/'duplicate_history')
+            startup_warnings=organize_report['warnings']+path_report['warnings']+duplicate_report['warnings']
             if startup_warnings:
                 QMessageBox.warning(None,'照片 Metadata 復原待核對','部分整理／改名／移動紀錄無法安全自動對帳；所有原始檔與資料庫紀錄均保留。請勿清空復原區。'+chr(10)+chr(10)+chr(10).join(startup_warnings[:8]))
     except Exception as exc:
