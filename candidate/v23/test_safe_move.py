@@ -43,7 +43,7 @@ class TestMove(unittest.TestCase):
             return original(path,record)
         with patch.object(module,'_append',side_effect=fail_end):
             done=move_files([self.a],self.dest,self.db,rename)
-        self.assertEqual(done,[(self.a,target)])
+        self.assertEqual([(a.resolve(),b.resolve()) for a,b in done],[(self.a.resolve(),target.resolve())])
         self.assertTrue(target.exists())
         self.assertIsNotNone(self.db.get_photo(target))
         self.assertIsNone(self.db.get_photo(self.a))
