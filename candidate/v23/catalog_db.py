@@ -207,6 +207,61 @@ class CatalogDatabase:
                     (photo_id, tname),
                 )
 
+    def get_tags_for_paths(self, file_paths: Sequence[Path | str]) -> Dict[str, List[str]]:
+        """Return existing tags for a group of photos with one bounded SQL query."""
+        norm_paths = list(dict.fromkeys(self._norm_path(p) for p in file_paths))
+        result: Dict[str, List[str]] = {p: [] for p in norm_paths}
+        if not norm_paths:
+            return result
+        # Keep each IN clause below conservative SQLite variable limits so a
+        # user can safely edit TAGs on large multi-selection batches.
+        for offset in range(0, len(norm_paths), 500):
+            chunk = norm_paths[offset:offset + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.conn.execute(
+                f"""
+                SELECT p.file_path, t.name
+                FROM photos p
+                LEFT JOIN photo_tags pt ON pt.photo_id = p.photo_id
+                LEFT JOIN tags t ON t.tag_id = pt.tag_id
+                WHERE p.file_path IN ({placeholders})
+                ORDER BY p.file_path ASC, t.name COLLATE NOCASE ASC;
+                """,
+                chunk,
+            ).fetchall()
+            for row in rows:
+                if row["name"] is not None:
+                    result[row["file_path"]].append(row["name"])
+        return result
+
+    def set_tags(self, file_path: Path | str, tags: Sequence[str]) -> None:
+        """Replace one photo's complete TAG set; an empty list clears all TAGs."""
+        self.batch_set_tags([file_path], tags)
+
+    def batch_set_tags(self, file_paths: Sequence[Path | str], tags: Sequence[str]) -> int:
+        """Atomically replace the complete TAG set for every supplied photo."""
+        norm_paths = list(dict.fromkeys(self._norm_path(p) for p in file_paths))
+        norm_tags = list(dict.fromkeys(self._normalize_tag_name(t) for t in tags))
+        if not norm_paths:
+            return 0
+        with self.transaction():
+            for norm_path in norm_paths:
+                self.conn.execute(
+                    """
+                    INSERT OR IGNORE INTO photos (file_path, favorite, rating, updated_at)
+                    VALUES (?, 0, 0, julianday('now'));
+                    """,
+                    (norm_path,),
+                )
+                row = self.conn.execute(
+                    "SELECT photo_id FROM photos WHERE file_path = ?;", (norm_path,)
+                ).fetchone()
+                photo_id = int(row["photo_id"])
+                self.conn.execute("DELETE FROM photo_tags WHERE photo_id = ?;", (photo_id,))
+                if norm_tags:
+                    self._attach_tags_in_tx(photo_id, norm_tags)
+        return len(norm_paths)
+
     def batch_update(
         self,
         file_paths: Sequence[Path | str],

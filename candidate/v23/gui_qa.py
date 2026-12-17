@@ -46,3 +46,81 @@ def verify_chrome(w, app, output):
     QTest.mouseClick(w.window_buttons[1],Qt.MouseButton.LeftButton);app.processEvents();assert not w.isMaximized()
     w.gallery.clear();w.gallery.blockSignals(False);w.timer.start(100)
     print('R08 GUI chrome: visible controls, overflow scroll, SVG resources, maximize/restore PASS',flush=True)
+
+
+def verify_dialog_chrome(w, app):
+    """Native DWM readback; actual Windows rendering remains a visual gate."""
+    import sys
+    if sys.platform != 'win32' or sys.getwindowsversion().build < 22000:
+        print('Dialog caption Windows 11 gate not applicable', flush=True)
+        return
+    from PySide6.QtWidgets import QDialog, QInputDialog, QMessageBox
+    from PySide6.QtCore import QTimer
+    from dialog_chrome import read_caption, CAPTION_COLOR, TEXT_COLOR, CAPTION, TEXT
+    def check(d):
+        for attr, expected in ((CAPTION_COLOR, CAPTION), (TEXT_COLOR, TEXT)):
+            hr, value = read_caption(int(d.winId()), attr)
+            assert hr == 0 and value == expected, (type(d).__name__, attr, hr, value)
+    for d in (QDialog(w), QMessageBox(w), QInputDialog(w), QMessageBox()):
+        d.setWindowTitle('PRISMORA dialog QA')
+        try:
+            d.show(); app.processEvents(); check(d)
+        finally:
+            d.close()
+    # Exercise the actual static getText path used by rename. Always dismiss.
+    errors = []
+    def inspect_modal():
+        d = app.activeModalWidget()
+        if not isinstance(d, QInputDialog):
+            errors.append('Rename dialog not found')
+            # A subsequent timer can reject the input if still opening.
+            for widget in app.topLevelWidgets():
+                if isinstance(widget, QInputDialog) and widget.isVisible():
+                    widget.reject()
+            return
+        try:
+            check(d)
+        except Exception as exc:
+            errors.append(str(exc))
+        finally:
+            d.reject()
+    QTimer.singleShot(150, inspect_modal)
+    QTimer.singleShot(3000, lambda: [d.reject() for d in app.topLevelWidgets() if isinstance(d, QInputDialog) and d.isVisible() and d.windowTitle()=='PRISMORA rename QA'])
+    _, ok = QInputDialog.getText(w, 'PRISMORA rename QA', 'New name')
+    assert not ok and not errors, errors
+    print('Windows DWM dialog caption readback PASS', flush=True)
+
+
+def verify_window_placement(w, app):
+    """Real Qt event dispatch with a forced native-move failure; no fake screen."""
+    from unittest.mock import patch
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QCursor, QMouseEvent
+    w.recenter_window(); app.processEvents()
+    assert not w.isMaximized() and not w.isFullScreen()
+    area=w._screen_work_area(QCursor.pos())
+    assert area is not None
+    assert w.geometry().x() >= area[0] and w.geometry().y() >= area[1]
+    widget=w.title_logo
+    local=QPoint(12,12); start=widget.mapToGlobal(local)
+    def dispatch(kind, pos, button, buttons):
+        event=QMouseEvent(kind,QPointF(widget.mapFromGlobal(pos)),QPointF(pos),button,buttons,Qt.KeyboardModifier.NoModifier)
+        app.sendEvent(widget,event)
+    before=w.geometry()
+    # Small displays may have no room to move, so assert exact clamped geometry.
+    from window_placement import drag_window
+    left=Qt.MouseButton.LeftButton; none=Qt.MouseButton.NoButton
+    with patch.object(w,'_start_title_move',return_value=False):
+        dispatch(QEvent.Type.MouseButtonPress,start,left,left)
+        state=w._title_drag_state
+        assert state is not None
+        target=start+QPoint(75,50)
+        expected=drag_window(w._screen_work_area(target),(target.x(),target.y()),state[1],state[2],w._window_minimum())
+        dispatch(QEvent.Type.MouseMove,target,none,left)
+        assert w.geometry().getRect()==expected,(w.geometry().getRect(),expected)
+        dispatch(QEvent.Type.MouseButtonRelease,target,left,none)
+        assert w._title_drag_state is None
+    assert w.commands['重置視窗位置'].shortcut().toString()=='Ctrl+Shift+Home'
+    w.commands['重置視窗位置'].trigger();app.processEvents()
+    assert not w.isMaximized()
+    print('Window placement and forced native-drag fallback PASS (actual Qt; multi-monitor requires hardware)',flush=True)

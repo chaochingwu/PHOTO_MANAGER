@@ -86,57 +86,101 @@ class FolderSyncManager:
         if a == b or a in b.parents or b in a.parents:
             raise VerificationError("Sync roots overlap")
 
-    def _scan(self, root):
+    def _root_ids(self):
+        self._validate_roots()
+        ids = []
+        for root in (self.source_dir, self.dest_dir):
+            st = root.stat()
+            if not root.is_dir():
+                raise VerificationError(f"Sync root unavailable: {root}")
+            ids.append((st.st_dev, st.st_ino))
+        return tuple(ids)
+
+    @staticmethod
+    def _check_cancel(cancel):
+        if cancel is not None and cancel.is_set():
+            raise VerificationError("同步已取消；已完成的安全複製保留，未執行的檔案不處理。")
+
+    def _scan(self, root, *, cancel=None, progress=None, phase="掃描資料夾"):
         result = {}
+        def report(path):
+            if progress:
+                progress(phase, len(result), 0, path)
+        report(None)
         for directory, dirs, files in os.walk(root, onerror=lambda e: (_ for _ in ()).throw(e)):
+            self._check_cancel(cancel)
             dirs[:] = [d for d in dirs if d.casefold() != ".photo_manager_recovery"]
             for name in dirs + files:
+                self._check_cancel(cancel)
                 p = Path(directory) / name
                 if p.is_symlink() or getattr(p.lstat(), "st_file_attributes", 0) & 0x400:
                     raise VerificationError(f"Reparse point: {p}")
             for name in files:
+                self._check_cancel(cancel)
                 p = Path(directory) / name
                 if not p.is_file():
                     raise VerificationError(f"Not a regular file: {p}")
-                result[p.relative_to(root).as_posix()] = (p, compute_sha256(p))
+                result[p.relative_to(root).as_posix()] = (p, compute_sha256(p, cancel=cancel))
+                report(p)
+        self._check_cancel(cancel)
         return result
 
-    def preview_supplement(self):
-        self._validate_roots()
-        left, right = self._scan(self.source_dir), self._scan(self.dest_dir)
+    def preview_supplement(self, *, cancel=None, progress=None):
+        root_ids = self._root_ids()
+        left = self._scan(self.source_dir, cancel=cancel, progress=progress, phase="比對左側資料夾")
+        right = self._scan(self.dest_dir, cancel=cancel, progress=progress, phase="比對右側資料夾")
         rows = []
         for rel in sorted(left.keys() | right.keys()):
+            self._check_cancel(cancel)
             a, b = left.get(rel), right.get(rel)
             if a and b:
                 rows.append((rel, "IDENTICAL" if a[1] == b[1] else "CONFLICT", a[1], b[1]))
             else:
                 rows.append((rel, "TO_RIGHT" if a else "TO_LEFT", a[1] if a else None, b[1] if b else None))
+        if self._root_ids() != root_ids:
+            raise RaceConditionError("Sync root changed during scan")
+        self._check_cancel(cancel)
+        self._preview_root_ids = root_ids
         return tuple(rows)
 
-    def execute_supplement(self, preview):
-        if tuple(preview) != self.preview_supplement():
+    def execute_supplement(self, preview, *, cancel=None, progress=None):
+        self._check_cancel(cancel)
+        root_ids = self._root_ids()
+        if getattr(self, "_preview_root_ids", root_ids) != root_ids:
+            raise RaceConditionError("Sync root changed after preview")
+        if tuple(preview) != self.preview_supplement(cancel=cancel, progress=progress):
             raise RaceConditionError("Preview changed; rescan required")
+        if self._root_ids() != root_ids:
+            raise RaceConditionError("Sync root changed after preview")
         batch = SyncBatchRecord(uuid.uuid4().hex, str(self.source_dir.resolve()), str(self.dest_dir.resolve()), "SUPPLEMENT")
         required = {self.source_dir: 0, self.dest_dir: 0}
-        for rel, action, lh, rh in preview:
-            if action in ("TO_RIGHT", "TO_LEFT"):
-                src, dst = (self.source_dir, self.dest_dir) if action == "TO_RIGHT" else (self.dest_dir, self.source_dir)
-                required[dst] += (src / rel).stat().st_size
+        actionable = [row for row in preview if row[1] in ("TO_RIGHT", "TO_LEFT")]
+        for rel, action, lh, rh in actionable:
+            self._check_cancel(cancel)
+            src, dst = (self.source_dir, self.dest_dir) if action == "TO_RIGHT" else (self.dest_dir, self.source_dir)
+            required[dst] += (src / rel).stat().st_size
         for root, size in required.items():
             if shutil.disk_usage(root).free < size:
                 raise VerificationError("Insufficient capacity")
+        self._check_cancel(cancel)
         self._batches[batch.batch_id] = batch
         self._save_state()
-        for rel, action, lh, rh in preview:
-            if action not in ("TO_RIGHT", "TO_LEFT"):
-                continue
+        for i, (rel, action, lh, rh) in enumerate(actionable):
+            self._check_cancel(cancel)
             src, dst, digest = (self.source_dir / rel, self.dest_dir / rel, lh) if action == "TO_RIGHT" else (self.dest_dir / rel, self.source_dir / rel, rh)
-            self._validate_roots()
-            if compute_sha256(src) != digest or dst.exists():
+            if progress:
+                progress("安全補充檔案", i, len(actionable), src)
+            self._check_cancel(cancel)
+            if self._root_ids() != root_ids:
+                raise RaceConditionError("Sync root changed during copy")
+            if compute_sha256(src, cancel=cancel) != digest or dst.exists():
                 raise RaceConditionError("File changed after preview")
+            self._check_cancel(cancel)
             res = self.engine.safe_copy_or_overwrite(src, dst, allow_overwrite=False, expected_source_sha256=digest)
             batch.actions.append(SyncActionRecord(uuid.uuid4().hex, rel, "COPIED", str(src.resolve()), str(dst.resolve()), digest, dest_after_sha256=res["sha256"]))
             self._save_state()
+        if progress:
+            progress("安全補充檔案", len(actionable), len(actionable), None)
         return batch
 
     def _load_state(self) -> None:

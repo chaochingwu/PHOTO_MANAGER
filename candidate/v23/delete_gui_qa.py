@@ -48,6 +48,28 @@ def _verify_delete(w,app,d,module):
         def fail(_):raise OSError('synthetic locked file')
         w._delete_paths([b],fail);wait();assert b.exists() and w.paths==[b] and len(errors)==1
         w._delete_paths([b],fake_trash);wait();assert w.gallery.count()==0 and w.paths==[]
+        # Exercise dedup with a live reader and a synthetic recycle destination.
+        from auto_dedup import plan_duplicates
+        from PySide6.QtWidgets import QMessageBox
+        keeper=root/'dedup-keeper.jpg';candidate=root/'dedup-copy.jpg'
+        # Deterministic keeper selection uses lexical order.
+        keeper,candidate=sorted((keeper,candidate))
+        for p in (keeper,candidate):p.write_bytes(b'dedup synthetic')
+        w.paths=[keeper,candidate];w.populate();w.selection_timer.stop()
+        plan=plan_duplicates([keeper,candidate],root)
+        started,release=Event(),Event()
+        w.work(reader,lambda _:None,pool=w.media_pool)
+        assert started.wait(3),'Dedup QA reader did not start'
+        with patch.object(QMessageBox,'information',return_value=QMessageBox.StandardButton.Ok):
+            try:
+                w._execute_duplicate_plan(plan,fake_trash)
+                app.processEvents();time.sleep(.05);app.processEvents()
+                assert w.busy and candidate.exists(),'Dedup recycled before media reader finished'
+            finally:release.set()
+            wait()
+        assert keeper.exists() and not candidate.exists() and w.paths==[keeper]
+        assert (root/'recycled'/candidate.name).read_bytes()==keeper.read_bytes()
+        assert len(errors)==1,errors
         # Actual Windows native recycle test with generated file only.
         if os.name=='nt':
             from recycle_backend import recycle_only

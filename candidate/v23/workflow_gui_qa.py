@@ -16,6 +16,70 @@ def wait_for(predicate, message, timeout=20):
     assert predicate(), message
 
 
+def verify_thumbnail_shortcuts(w, app):
+    """Test actual Browser QAction dispatch, not merely triggering an action."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeySequence
+    ctrl=Qt.KeyboardModifier.ControlModifier
+    shift=Qt.KeyboardModifier.ShiftModifier
+    expected={'Ctrl+=','Ctrl++','Ctrl+Shift+=','Ctrl+Shift++'}
+    actual={seq.toString(QKeySequence.SequenceFormat.PortableText) for seq in w.commands['縮圖放大'].shortcuts()}
+    assert expected <= actual, (expected,actual)
+    w.activateWindow();w.gallery.setFocus();app.processEvents()
+    previous=w.slider.value()
+    try:
+        for key,mod in ((Qt.Key.Key_Equal,ctrl),(Qt.Key.Key_Plus,ctrl),(Qt.Key.Key_Equal,ctrl|shift),(Qt.Key.Key_Plus,ctrl|shift)):
+            w.slider.setValue(128)
+            QTest.keyClick(w.gallery,key,mod)
+            QTest.qWait(30)
+            assert w.slider.value()==144,(key,mod,w.slider.value())
+            QTest.keyClick(w.gallery,Qt.Key.Key_Minus,ctrl)
+            QTest.qWait(30)
+            assert w.slider.value()==128
+        w.slider.setValue(w.slider.maximum())
+        QTest.keyClick(w.gallery,Qt.Key.Key_Equal,ctrl);QTest.qWait(30)
+        assert w.slider.value()==w.slider.maximum()
+        w.slider.setValue(w.slider.minimum())
+        QTest.keyClick(w.gallery,Qt.Key.Key_Minus,ctrl);QTest.qWait(30)
+        assert w.slider.value()==w.slider.minimum()
+    finally:
+        w.slider.setValue(previous)
+    print('GUI thumbnail shortcut aliases, single step, inverse and limits PASS',flush=True)
+
+
+def verify_archive_dialog(w, app, directory):
+    """Drive the actual combined dialog, using synthetic paths only; no file mutation."""
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLineEdit, QComboBox, QSpinBox, QTableWidget
+    root=Path(directory)/'archive-dialog-qa';root.mkdir();dst=root/'library';dst.mkdir()
+    p=root/'IMG_0001.jpg';p.write_bytes(b'photo');errors=[]
+    def drive():
+        d=app.activeModalWidget()
+        try:
+            assert isinstance(d,QDialog) and d.objectName()=='archiveNamingDialog'
+            op=d.findChild(QComboBox,'archiveOperation');assert op.currentIndex()==0
+            d.findChild(QLineEdit,'archiveDestination').setText(str(dst))
+            d.findChild(QLineEdit,'archiveTemplate').setText('%D_旅行_%N')
+            d.findChild(QLineEdit,'archiveDate').setText('2025-08-16')
+            d.findChild(QSpinBox,'archiveStart').setValue(9)
+            d.findChild(QSpinBox,'archiveDigits').setValue(4)
+            d.findChild(QComboBox,'archiveLayout').setCurrentIndex(3)
+            assert d.findChild(QTableWidget,'archiveLivePreview').item(0,1).text().replace('\\','/')=='2025/08/2025-08-16_旅行_0009.jpg'
+            op.setCurrentIndex(1)
+            d.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).click()
+        except BaseException as exc:
+            errors.append(exc)
+            if isinstance(d,QDialog):d.reject()
+    QTimer.singleShot(100,drive)
+    result=w.naming_dialog(True,archive_paths=(p,))
+    assert not errors,errors
+    assert result is not None
+    target,move,namer=result
+    assert target==dst and move and namer(p,0,None).replace('\\','/')=='2025/08/2025-08-16_旅行_0009.jpg'
+    assert p.read_bytes()==b'photo' and not list(dst.iterdir())
+    print('GUI combined archive dialog: actual controls, preview, safe mode and plan only PASS',flush=True)
+
+
 def verify_workflow(w, app, directory):
     root=Path(directory)/'workflow-gui-qa';root.mkdir()
     src=root/'來源';dst=root/'目的';src.mkdir();dst.mkdir()
@@ -52,6 +116,31 @@ def verify_workflow(w, app, directory):
     assert (dst/'保留.txt').read_bytes()==b'extra' and original.read_bytes()==b'changed'
     assert not errors,errors
     print('GUI backup: real QAction, confirmation cancel, first/repeat/versioned, progress, original bytes PASS',flush=True)
+    # Sync uses real QAction and worker dispatch. Only folder selection and
+    # confirmation are mocked; native-picker stability still requires real Windows QA.
+    left=root/'sync-left';right=root/'sync-right';left.mkdir();right.mkdir()
+    (left/'left.txt').write_bytes(b'left');(right/'right.txt').write_bytes(b'right')
+    (left/'same-name.txt').write_bytes(b'conflict A');(right/'same-name.txt').write_bytes(b'conflict B')
+    results.clear()
+    def sync_command(approve):
+        with patch.object(QFileDialog,'getExistingDirectory',side_effect=[str(left),str(right)]) as picker, \
+             patch.object(w,'preview',return_value=approve) as preview, \
+             patch.object(QMessageBox,'information',side_effect=lambda parent,title,message:results.append(message)), \
+             patch.object(w,'error',side_effect=errors.append):
+            w.commands['雙向差異預覽與補充（不刪除、不覆寫）'].trigger()
+            assert w.busy and w.statusBar().findChildren(QProgressBar)
+            wait_for(lambda:not w.busy,'sync timed out')
+            QTest.qWait(30)
+            assert preview.call_count==1 and picker.call_count==2
+            assert all(call.kwargs['options'] & QFileDialog.Option.DontUseNativeDialog for call in picker.call_args_list)
+    sync_command(False)
+    assert not results and not (left/'right.txt').exists() and not (right/'left.txt').exists()
+    sync_command(True)
+    assert '已補充 2' in results[-1] and (left/'right.txt').read_bytes()==b'right' and (right/'left.txt').read_bytes()==b'left'
+    assert (left/'same-name.txt').read_bytes()==b'conflict A' and (right/'same-name.txt').read_bytes()==b'conflict B'
+    sync_command(True)
+    assert '沒有缺漏' in results[-1] and not errors,errors
+    print('GUI sync: QAction, preview cancel, two-way supplement, conflicts, repeat and progress PASS',flush=True)
     # Script only the folder/naming/preview choices; real QAction, worker scan,
     # publication and source retention are exercised in source and packaged QA.
     from PIL import Image
@@ -85,13 +174,13 @@ def verify_workflow(w, app, directory):
     original_ids={p:p.stat().st_ino for p in original_paths}
     def organize_command(approved):
         w.gallery.selectAll();assert set(w.selected())==set(original_paths)|{excluded}
-        with patch.object(w,'naming_dialog',return_value=namer), \
+        with patch.object(w,'naming_dialog',return_value=(imported,True,namer)), \
              patch.object(w,'choose_import_extensions',return_value={'.jpg'}), \
              patch.object(w,'preview',return_value=approved) as preview, \
              patch.object(QMessageBox,'question',return_value=yes), \
              patch.object(QMessageBox,'information',side_effect=lambda parent,title,message:results.append(message)), \
              patch.object(w,'error',side_effect=errors.append):
-            w.commands['移動並整理（可復原）'].trigger()
+            w.commands['批次改名與歸檔…'].trigger()
             assert w.busy and w.statusBar().findChildren(QProgressBar)
             wait_for(lambda:not w.busy,'organization timed out')
             assert preview.call_count==1 and len(preview.call_args.args[1])==2

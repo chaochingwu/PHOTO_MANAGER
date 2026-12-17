@@ -5,6 +5,7 @@ from pathlib import Path
 from queue import SimpleQueue, Empty
 from PySide6.QtCore import Qt, QSize, QDir, Signal, QRunnable, QThreadPool, QUrl, QTimer, QEvent, QModelIndex
 from viewer_zoom import zoom_geometry
+from window_placement import nearest_screen, fit_window, drag_window
 from details_view import create_details,select_rows
 from inplace_rename import plan_names, execute as execute_rename
 from beta10_integration import Integration
@@ -13,18 +14,20 @@ from privacy_lock import PrivacyLockManager, PrivacyController, NonBypassableLoc
 from library_scan import scan_files,recycle_files,scan_import_sources
 from folder_actions import checked_folder, create_child, folder_contents, plan_folder_copy, execute_folder_copy
 from ui_theme import stylesheet,ASSETS
+from dialog_chrome import install_dialog_chrome
 from build_info import PRODUCT_NAME, VERSION, BUILD, BUILD_DATE
 from about_dialog import create_about
 
-from PySide6.QtGui import QAction, QIcon, QImage, QPixmap, QDesktopServices, QKeySequence, QFont, QFontDatabase, QFontMetrics, QRawFont
-from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QSplitter,QFileSystemModel,QTreeView,QListWidget,QListWidgetItem,QLabel,QVBoxLayout,QHBoxLayout,QLineEdit,QToolBar,QSlider,QFileDialog,QMessageBox,QInputDialog,QDialog,QDialogButtonBox,QTableWidget,QTableWidgetItem,QAbstractItemView,QMenu,QMenuBar,QFormLayout,QCheckBox,QPushButton,QPlainTextEdit,QScrollArea,QComboBox,QStackedWidget,QTabWidget,QStyle,QToolButton,QFrame,QSizeGrip,QSizePolicy,QProgressBar)
+from PySide6.QtGui import QAction, QIcon, QImage, QPixmap, QDesktopServices, QKeySequence, QFont, QFontDatabase, QFontMetrics, QRawFont, QCursor
+from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QSplitter,QFileSystemModel,QTreeView,QListWidget,QListWidgetItem,QLabel,QVBoxLayout,QHBoxLayout,QLineEdit,QToolBar,QSlider,QFileDialog,QMessageBox,QInputDialog,QDialog,QDialogButtonBox,QTableWidget,QTableWidgetItem,QAbstractItemView,QMenu,QMenuBar,QFormLayout,QCheckBox,QPushButton,QPlainTextEdit,QScrollArea,QComboBox,QSpinBox,QStackedWidget,QTabWidget,QStyle,QToolButton,QFrame,QSizeGrip,QSizePolicy,QProgressBar)
 from PIL import Image, ImageOps
 try:
     from pillow_heif import register_heif_opener
     register_heif_opener()
 except ImportError: pass
 from safe_file_engine import SafeFileEngine, compute_sha256
-from jpeg_metadata import publish_edit, normalized_date
+from jpeg_metadata import normalized_date
+from capture_date_inplace import plan_dates, apply_dates
 from import_export import ImportExportManager, find_existing_imports, verify_existing_imports
 from iphone_usb import IPhoneUSB, ShellBridge, publish_staged_media
 import tempfile, threading, shutil
@@ -32,6 +35,8 @@ from folder_sync import FolderSyncManager
 from folder_backup import backup
 from takeout import MEDIA, TakeoutWorkspace, reject_links
 from catalog_db import CatalogDatabase
+from tag_editor_dialog import TagEditorDialog
+from catalog_search import search_text, split_tags, path_key, matching_keys, favorite_paths, file_matches, scan_tag_catalog
 from metadata_reader import read_metadata
 from metadata_display import pages
 from video_thumbnail import VideoThumbnail
@@ -252,7 +257,10 @@ class Browser(QMainWindow):
         self.address=QLineEdit(); self.address.returnPressed.connect(lambda:self.open_folder(Path(self.address.text()))); nav.addWidget(self.address,1)
         self.recursive=QCheckBox("包含子資料夾");self.recursive.setChecked(False);nav.addWidget(self.recursive);self.recursive.toggled.connect(lambda _:self.open_folder(self.folder,False))
         self.extensions=QPushButton("副檔名 ▾");self.extension_menu=QMenu(self.extensions);self.extensions.setMenu(self.extension_menu);nav.addWidget(self.extensions);self.ext_filter=None
-        self.search=QLineEdit(); self.search.setPlaceholderText('搜尋檔名／TAG'); self.search.textChanged.connect(self.populate); nav.addWidget(self.search)
+        self.catalog_search=False;self.catalog_unavailable=0;self.catalog_cancel=None
+        self.search_timer=QTimer(self);self.search_timer.setSingleShot(True);self.search_timer.setInterval(180);self.search_timer.timeout.connect(self._run_catalog_search)
+        self.search=QLineEdit();self.search.setPlaceholderText('搜尋目前資料夾：檔名／TAG');self.search.setClearButtonEnabled(True);self.search.textChanged.connect(self._search_changed);self.search.returnPressed.connect(self._search_submit);nav.addWidget(self.search)
+        self.catalog_button=QPushButton('全庫 TAG');self.catalog_button.setCheckable(True);self.catalog_button.setToolTip('搜尋所有已建立 TAG 的照片，不掃描未建立索引的磁碟');self.catalog_button.clicked.connect(self._toggle_catalog_search);nav.addWidget(self.catalog_button)
         split=QSplitter(); outer.addWidget(split,1); self.tree=QTreeView(); self.fs=QFileSystemModel(self); self.fs.setFilter(QDir.Filter.Dirs|QDir.Filter.NoDotAndDotDot|QDir.Filter.Drives); self.fs.setRootPath(''); self.tree.setModel(self.fs); self.tree.setHeaderHidden(True)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu);self.tree.customContextMenuRequested.connect(self.folder_context)
         for i in range(1,4): self.tree.hideColumn(i)
@@ -310,23 +318,23 @@ class Browser(QMainWindow):
                 ('大圖',self.view,'Return'),('上一頁',lambda:self.go(-1),'Alt+Left'),('下一頁',lambda:self.go(1),'Alt+Right'),('上層資料夾',lambda:self.open_folder(self.folder.parent),'Alt+Up'),('下層資料夾',self.enter_child,'Alt+Down'),('重新整理',lambda:self.open_folder(self.folder,False),'F5'),('',None,None),
                 ('檢視模式',[('縮圖模式',lambda:self.set_view_mode('icons'),None),('清單模式',lambda:self.set_view_mode('list'),None),('詳細資料',lambda:self.set_view_mode('details'),None)],None),
                 ('排序方式',[('檔名遞增',lambda:self.set_sort('name'),None),('檔名遞減',lambda:self.set_sort('name_desc'),None),('修改時間（新到舊）',lambda:self.set_sort('modified'),None)],None),
-                ('縮圖放大',lambda:self.slider.setValue(self.slider.value()+16),'Ctrl++'),('縮圖縮小',lambda:self.slider.setValue(self.slider.value()-16),'Ctrl+-'),('',None,None),
-                ('更新照片資訊',self.selection_changed,None),('全螢幕',self.toggle_browser_fullscreen,'Ctrl+Shift+F'),
+                ('縮圖放大',lambda:self.slider.setValue(self.slider.value()+16),('Ctrl+=','Ctrl++','Ctrl+Shift+=','Ctrl+Shift++')),('縮圖縮小',lambda:self.slider.setValue(self.slider.value()-16),'Ctrl+-'),('',None,None),
+                ('更新照片資訊',self.selection_changed,None),('全螢幕',self.toggle_browser_fullscreen,'Ctrl+Shift+F'),('重置視窗位置',self.recenter_window,'Ctrl+Shift+Home'),
                 ('窗格',[('切換資料夾窗格',lambda:self.tree.parentWidget().setVisible(not self.tree.parentWidget().isVisible()),None),('切換照片資訊窗格',lambda:self.info_tabs.parentWidget().setVisible(not self.info_tabs.parentWidget().isVisible()),None)],None)],
             '編輯':[
                 ('剪下',self.cut_file_clipboard,'Ctrl+X'),('複製',self.copy_file_clipboard,'Ctrl+C'),('貼上',self.paste_file_clipboard,'Ctrl+V'),('刪除',self.delete_selected,'Delete'),('重新命名',self.rename_selected,'F2'),('復原重新命名',self.undo_rename,None),('',None,None),
                 ('複製影像',self.copy_image_clipboard,'Ctrl+Shift+C'),('移動到資料夾',self.move_to_folder,None),('複製路徑',lambda:QApplication.clipboard().setText('\n'.join(map(str,self.selected()))),None),('複製詳細資訊',lambda:QApplication.clipboard().setText('\n\n'.join(t.toPlainText() for t in self.info_pages)),None),('',None,None),
                 ('搜尋',lambda:self.search.setFocus(),'F3'),('',None,None),('全選',self.gallery.selectAll,'Ctrl+A'),('選擇所有影像',self.select_images,'Ctrl+I'),('取消選取',self.gallery.clearSelection,None),('反向選取',self.invert_selection,None)],
             '工具':[
+                ('批次重新命名',self.rename_batch,None),
                 ('影像編輯器',lambda:self.integration.editor(),None),
                 ('外部編輯器',[('使用外部編輯器…',self.open_external_editor,None),('新增外部程式…',self.add_external_editor,None),('移除外部程式…',self.remove_external_editor,None)],None),
                 ('螢幕擷取',[('區域擷取（選擇螢幕）',self.integration.capture_region,None),('全螢幕擷取（選擇螢幕）',lambda:self.integration.capture(),None),('指定視窗擷取',self.integration.capture_window,None),('指定控制項擷取',self.integration.capture_control,None),('自動捲動長圖擷取',self.integration.capture_scroll,None),('延遲區域擷取',self.integration.capture_delayed,None),('重複上次區域',self.integration.capture_repeat,None)],None),('',None,None),
-                ('批次重新命名',self.rename_batch,None),('修改 JPEG 拍攝日期…',self.edit_capture_date,None),('',None,None),
                 ('資料夾備份',self.backup_folder,None),('資料夾同步',[('雙向差異預覽與補充（不刪除、不覆寫）',self.sync,None)],None),('磁碟容量',self.disk_capacity,None),('',None,None),
                 ('應用程式密碼鎖',[('設定密碼鎖',self.privacy.settings,None),('立即鎖定',self.privacy.lock,'Ctrl+L')],None)],
             '整理':[
-                ('複製並整理…',self.copy_organize,None),('移動並整理（可復原）',lambda:self.organize_here(True),None),('還原整理前的檔名與位置',self.undo_organize,None),('',None,None),
-                ('分類',[('全部照片',lambda:self.filter('all'),None),('僅愛心（目前資料夾）',lambda:self.filter('favorite'),None),('我的最愛（全部資料夾）',self.open_favorites,None),('加入愛心',lambda:self.favorite(True),None),('取消愛心',lambda:self.favorite(False),None),('加入 TAG',self.tag,None),('評等',self.rating,None)],None),('',None,None),
+                ('批次改名與歸檔…',self.archive_selected,None),('修改 JPEG 拍攝日期…',self.edit_capture_date,None),('還原整理前的檔名與位置',self.undo_organize,None),('',None,None),
+                ('分類',[('全部照片',lambda:self.filter('all'),None),('僅愛心（目前資料夾）',lambda:self.filter('favorite'),None),('我的最愛（全部資料夾）',self.open_favorites,None),('加入愛心',lambda:self.favorite(True),None),('取消愛心',lambda:self.favorite(False),None),('編輯 TAG…',self.tag,None),('評等',self.rating,None)],None),('',None,None),
                 ('重複照片檢查',self.find_duplicates,None),('復原重複照片',self.undo_duplicates,None)],
             '說明':[('關於 PRISMORA',self.about,None),('Beta 限制',self.beta_limits,None),('快捷鍵',self.shortcuts,None)]}
         def add_actions(menu,actions):
@@ -335,11 +343,12 @@ class Browser(QMainWindow):
                 if isinstance(fn,list):add_actions(menu.addMenu(label),fn);continue
                 assert label not in self.commands, f'重複指令：{label}'
                 a=QAction(label,self);a.triggered.connect(fn);menu.addAction(a);self.commands[label]=a
-                if key:a.setShortcut(QKeySequence(key))
+                if isinstance(key,tuple):a.setShortcuts([QKeySequence(k) for k in key])
+                elif key:a.setShortcut(QKeySequence(key))
         for title,actions in grouped.items():
             add_actions(self.menuBar().addMenu(title),actions)
         toolbar=QToolBar('快速工具列',self);toolbar.setMovable(False);toolbar.setIconSize(QSize(16,16));toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly);self.addToolBar(toolbar)
-        for group in ((('上一頁','back'),('下一頁','forward'),('上層資料夾','parent'),('下層資料夾','child')),(('重新整理','refresh'),('開啟資料夾','folder')),(('大圖','view'),),(('複製並整理…','copy'),('重複照片檢查','search'))):
+        for group in ((('上一頁','back'),('下一頁','forward'),('上層資料夾','parent'),('下層資料夾','child')),(('重新整理','refresh'),('開啟資料夾','folder')),(('大圖','view'),),(('批次重新命名','rename'),('批次改名與歸檔…','copy'),('重複照片檢查','search'))):
             if toolbar.actions():toolbar.addSeparator()
             for name,icon in group:
                 action=self.commands[name];action.setIcon(QIcon(str(ASSETS/(icon+'.svg'))));action.setToolTip(name);toolbar.addAction(action)
@@ -424,16 +433,71 @@ class Browser(QMainWindow):
         self.sort_mode=mode
         if self.details_active():self.detail_table.sortByColumn(4 if mode=='modified' else 0,Qt.SortOrder.AscendingOrder if mode=='name' else Qt.SortOrder.DescendingOrder)
         else:self.populate()
+    def _screen_work_area(self, point):
+        screens=QApplication.screens()
+        areas=[s.availableGeometry().getRect() for s in screens]
+        if not areas:return None
+        screen=QApplication.screenAt(point)
+        if screen is not None:return screen.availableGeometry().getRect()
+        return areas[nearest_screen((point.x(),point.y()),areas)]
+    def _window_minimum(self):
+        hint=self.minimumSizeHint();minimum=self.minimumSize()
+        return max(1,hint.width(),minimum.width()),max(1,hint.height(),minimum.height())
+    def place_startup_window(self):
+        self.ensurePolished()
+        if self.layout():self.layout().activate()
+        area=self._screen_work_area(QCursor.pos())
+        if area is not None:self.setGeometry(*fit_window(area,(1400,850),self._window_minimum()))
+        logging.info('Window startup screens=%s geometry=%s',[(s.name(),s.availableGeometry().getRect(),s.devicePixelRatio()) for s in QApplication.screens()],self.geometry().getRect())
+    def recenter_window(self):
+        self._title_drag_state=None
+        area=self._screen_work_area(QCursor.pos())
+        if area is None:return
+        self.showNormal()
+        self.setGeometry(*fit_window(area,(1400,850),self._window_minimum()))
+        logging.info('Window recentered geometry=%s',self.geometry().getRect())
     def toggle_maximized(self):
-        if self.isMaximized():self.showNormal()
+        self._title_drag_state=None
+        if self.isMaximized():
+            self.showNormal()
+            area=self._screen_work_area(self.frameGeometry().center())
+            if area is not None:self.setGeometry(*fit_window(area,(self.width(),self.height()),self._window_minimum(),(self.x(),self.y())))
         else:self.showMaximized()
+    def _start_title_move(self):
+        handle=self.windowHandle()
+        return bool(handle and handle.startSystemMove())
     def eventFilter(self,obj,event):
         if obj in (getattr(self,'_menu_bar',None),getattr(self,'title_logo',None),getattr(self,'title_strip',None),getattr(self,'title_drag',None)):
-            if event.type() in (QEvent.Type.MouseButtonPress,QEvent.Type.MouseButtonDblClick) and event.button()==Qt.MouseButton.LeftButton:
+            kind=event.type()
+            drag=getattr(self,'_title_drag_state',None)
+            if kind in (QEvent.Type.MouseButtonPress,QEvent.Type.MouseButtonDblClick) and event.button()==Qt.MouseButton.LeftButton:
+                self._title_drag_state=None
                 if obj is not self.menuBar() or self.menuBar().actionAt(event.position().toPoint()) is None:
-                    if event.type()==QEvent.Type.MouseButtonDblClick:self.toggle_maximized();return True
-                    handle=self.windowHandle()
-                    if handle and handle.startSystemMove():return True
+                    if kind==QEvent.Type.MouseButtonDblClick:self.toggle_maximized();return True
+                    if self._start_title_move():return True
+                    if self.isFullScreen():return True
+                    p=event.globalPosition().toPoint();frame=self.frameGeometry()
+                    normal=self.normalGeometry() if self.isMaximized() else self.geometry()
+                    size=(normal.width(),normal.height()) if normal.isValid() else (1400,850)
+                    anchor=((p.x()-frame.x())/max(1,frame.width()),max(0,min(31,p.y()-frame.y())))
+                    self._title_drag_state=(p,size,anchor,False)
+                    logging.info('Native title move unavailable; manual fallback')
+                    return True
+            elif drag is not None and kind==QEvent.Type.MouseMove:
+                if not event.buttons()&Qt.MouseButton.LeftButton:
+                    self._title_drag_state=None
+                else:
+                    p=event.globalPosition().toPoint();start,size,anchor,moving=drag
+                    if not moving and (p-start).manhattanLength()<QApplication.startDragDistance():return True
+                    area=self._screen_work_area(p)
+                    if area is not None:
+                        if self.isMaximized():self.showNormal()
+                        self.setGeometry(*drag_window(area,(p.x(),p.y()),size,anchor,self._window_minimum()))
+                        self._title_drag_state=(start,size,anchor,True)
+                    return True
+            elif drag is not None and kind in (QEvent.Type.MouseButtonRelease,QEvent.Type.UngrabMouse,QEvent.Type.WindowDeactivate,QEvent.Type.Hide):
+                self._title_drag_state=None
+                if kind==QEvent.Type.MouseButtonRelease:return True
         return super().eventFilter(obj,event)
     def enter_child(self):
         idx=self.tree.currentIndex()
@@ -703,24 +767,36 @@ class Browser(QMainWindow):
     def disk_capacity(self):
         import shutil
         d=shutil.disk_usage(self.folder);QMessageBox.information(self,'磁碟容量',f'總容量 {d.total/2**30:.2f} GiB\n可用 {d.free/2**30:.2f} GiB')
-    def shortcuts(self):QMessageBox.information(self,'快捷鍵','Ctrl+O 開啟資料夾\nF5 重新整理\nF2 重新命名\nCtrl+A 全選縮圖\nCtrl+滾輪 縮圖大小\n大圖：滾輪縮放、拖曳、左右鍵、F11 全螢幕、ESC 返回')
+    def shortcuts(self):QMessageBox.information(self,'快捷鍵','Ctrl+O 開啟資料夾\nF5 重新整理\nF2 重新命名\nCtrl+A 全選縮圖\nCtrl+= / Ctrl++ 放大縮圖\nCtrl+- 縮小縮圖\nCtrl+滾輪 縮圖大小\n大圖：滾輪縮放、拖曳、左右鍵、F11 全螢幕、ESC 返回')
     def about(self): create_about(self).exec()
-    def beta_limits(self): QMessageBox.information(self,'V'+VERSION,'自動 SHA256 重複檔案檢查（資源回收筒）、命名規則範本、縮圖快取。同磁碟整理採原生移動及復原紀錄；跨磁碟保留驗證後的復原原檔，無永久刪除。影片內部播放需 Windows 支援的編碼；iPhone USB 直接匯入為待實機驗證功能：需手機解鎖、信任及 Windows 能辨識；保留原始檔。批次可另存 JPEG 日期修正版；Takeout 可補寫缺失 JPEG 日期及 GPS，不改動來源，非 JPEG 不回寫。尚待 Windows 實機完整驗收。')
+    def beta_limits(self): QMessageBox.information(self,'V'+VERSION,'自動 SHA256 重複檔案檢查（資源回收筒）、命名規則範本、縮圖快取。同磁碟整理採原生移動及復原紀錄；跨磁碟保留驗證後的復原原檔，無永久刪除。影片內部播放需 Windows 支援的編碼；iPhone USB 直接匯入為待實機驗證功能：需手機解鎖、信任及 Windows 能辨識；保留原始檔。JPEG 拍攝日期可經確認後原地修改；Takeout 可補寫缺失 JPEG 日期及 GPS，不改動來源，非 JPEG 不回寫。尚待 Windows 實機完整驗收。')
     def choose_folder(self):
         p=QFileDialog.getExistingDirectory(self,'開啟資料夾',str(self.folder));
         if p:self.open_folder(Path(p))
     def open_folder(self,p,history=True):
-        if not p.is_dir(): return self.error('資料夾不存在或無法存取')
+        try:
+            if not p.is_dir(): return self.error('資料夾不存在或無法存取')
+        except PermissionError:return self.error('資料夾無法存取')
         if in_recovery(p):return self.error('復原區請透過復原整理功能管理')
+        self._leave_catalog_search()
         self.collection=False; self.filter_mode='all'; self.folder=p.absolute(); self.address.setText(str(self.folder)); self.generation+=1; g=self.generation; self.paths=[]; self.thumbs.clear(); self.pending.clear(); self.gallery.clear();self.gallery.clear_thumbnail_refs();self.file_stats={};self.refresh_details(clear_metadata=True); self.count.setText('掃描中…')
         if history:
             self.hist=self.hist[:self.hidx+1]+[self.folder]; self.hidx=len(self.hist)-1
         folder=self.folder; recursive=self.recursive.isChecked()
+        self.count.setToolTip('')
         def scan():
-            stats={};paths=scan_files(folder,recursive,stat_cache=stats);return paths,stats
+            stats={};skipped=[];paths=scan_files(folder,recursive,stat_cache=stats,skipped=skipped);return paths,stats,skipped
         def finish(v):
-            if g==self.generation:self.paths,self.file_stats=v;self.rebuild_extensions();self.populate()
-        self.work(scan,finish,lambda e:self.error(e) if g==self.generation else None)
+            if g!=self.generation:return
+            self.paths,self.file_stats,skipped=v;self.rebuild_extensions();self.populate()
+            if skipped:
+                for path in skipped:logging.warning('Browse access denied: %s',path)
+                message=f'瀏覽結果不完整：已略過 {len(skipped):,} 個無法存取的項目'
+                self.count.setToolTip(message);self.statusBar().showMessage(message,15000)
+        def failed(e):
+            if g==self.generation:
+                self.count.setText('掃描未完成');self.error(e)
+        self.work(scan,finish,failed)
     def rebuild_extensions(self):
         self.extension_menu.clear();exts=sorted({p.suffix.lower() for p in self.paths});self.ext_filter=None
         def toggle_all(on):
@@ -763,14 +839,17 @@ class Browser(QMainWindow):
         if QMessageBox.question(self,'移至資源回收筒',f'確定將 {len(paths)} 個檔案移至資源回收筒？',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
         from recycle_backend import recycle_only
         self._delete_paths(paths,recycle_only)
-    def _delete_paths(self,paths,trash):
-        if self.busy:return self.error('已有操作正在執行')
-        paths=tuple(paths)
+    def _quiesce_recycle_readers(self):
+        # Invalidate late thumbnail/metadata callbacks before native recycle.
         self.close_viewer()
         self.selection_timer.stop();self.selection_epoch+=1;self.media_epoch+=1
         self.pending.clear();self.detail_pending=None;self.detail_epoch+=1;self.detail_cursor=0;self.media_pool.clear();self.video_thumb.cancel()
         self.preview_label.clear()
         for page in self.info_pages:page.clear()
+    def _delete_paths(self,paths,trash):
+        if self.busy:return self.error('已有操作正在執行')
+        paths=tuple(paths)
+        self._quiesce_recycle_readers()
         # Do not recycle while our own decoders are holding the selected files.
         # Wait in the operation worker, not in the GUI event loop; no AV bypass.
         def recycle_when_idle():
@@ -794,6 +873,7 @@ class Browser(QMainWindow):
         i=self.hidx+d
         if 0<=i<len(self.hist):self.hidx=i;self.open_folder(self.hist[i],False)
     def open_favorites(self):
+        self._leave_catalog_search()
         self.collection=True;self.filter_mode='favorite';self.generation+=1;g=self.generation;self.paths=[];self.thumbs.clear();self.pending.clear();self.gallery.clear();self.gallery.clear_thumbnail_refs();self.file_stats={};self.refresh_details(clear_metadata=True);self.address.setText(str(self.folder));self.count.setText('讀取我的最愛…')
         records=self.db.search_photos(favorite_only=True)
         def scan():
@@ -809,31 +889,88 @@ class Browser(QMainWindow):
             if g==self.generation:
                 paths,self.file_stats=value;self.paths=paths;self.rebuild_extensions();self.populate();self.count.setText(f'我的最愛｜{len(paths)} 個可讀取檔案；{len(records)-len(paths)} 個離線或不存在（保留愛心紀錄）')
         self.work(scan,finish)
+    def _leave_catalog_search(self):
+        self.search_timer.stop()
+        if self.catalog_cancel is not None:self.catalog_cancel.set()
+        self.catalog_search=False;self.catalog_unavailable=0;self.catalog_button.setChecked(False)
+        self.search.setPlaceholderText('搜尋目前資料夾：檔名／TAG')
+    def _toggle_catalog_search(self,checked):
+        if not checked:
+            self.open_folder(self.folder,False)
+            # If the original directory is now offline, keep the mode truthful.
+            if self.catalog_search:self.catalog_button.setChecked(True)
+            return
+        self.catalog_search=True;self.search.setPlaceholderText('搜尋全庫已建立的 TAG')
+        self._search_changed();self._search_submit()
+    def _search_changed(self,*_):
+        if not self.catalog_search:
+            self.populate();return
+        # Immediately invalidate old results so no stale selection can be edited.
+        if self.catalog_cancel is not None:self.catalog_cancel.set()
+        self.generation+=1;self.collection=True;self.filter_mode='all';self.catalog_unavailable=0
+        self.paths=[];self.file_stats={};self.pending.clear();self.thumbs.clear();self.gallery.clear();self.gallery.clear_thumbnail_refs();self.refresh_details(clear_metadata=True)
+        self.selection_timer.stop();self.selection_epoch+=1;self.preview_label.clear()
+        for page in self.info_pages:page.clear()
+        self.count.setToolTip('');self.count.setText('全庫 TAG 搜尋中…' if search_text(self.search.text()) else '請輸入 TAG 名稱')
+        self.search_timer.start()
+    def _search_submit(self):
+        if self.catalog_search:
+            if self.search_timer.isActive():self.search_timer.stop();self._run_catalog_search()
+        else:self.populate()
+    def _run_catalog_search(self):
+        term=search_text(self.search.text())
+        if not self.catalog_search or not term:return
+        g=self.generation;cancel=threading.Event();self.catalog_cancel=cancel
+        db_path=self.db.db_path
+        def finish(value):
+            if not self.catalog_search or g!=self.generation or cancel.is_set():return
+            self.paths,self.file_stats,self.catalog_unavailable=value;self.rebuild_extensions();self.populate()
+        def failed(e):
+            if self.catalog_search and g==self.generation and not cancel.is_set():
+                self.count.setText('全庫 TAG 搜尋失敗');self.error(e)
+        self.work(lambda:scan_tag_catalog(db_path,term,MEDIA,STATE,cancel),finish,failed)
+    def _result_count(self,selected=None):
+        scope='全庫 TAG' if self.catalog_search else ('我的最愛' if self.collection else '目前資料夾'+('及子資料夾' if self.recursive.isChecked() else ''))
+        term=search_text(self.search.text())
+        label=f'{scope}｜{self.gallery.count():,} 個'+('符合搜尋的檔案' if term else '媒體檔案')
+        if term and not self.gallery.count():label+='（無符合結果）'
+        if self.catalog_search and self.catalog_unavailable:label+=f'｜{self.catalog_unavailable:,} 個離線或不可讀'
+        if selected is not None:label+=f'｜已選取 {selected:,} 個'
+        self.count.setText(label+'｜Ctrl + 滾輪縮放')
     def filter(self,x):
         if self.collection and x=='all':self.open_folder(self.folder,False);return
         self.filter_mode=x;self.populate()
     def populate(self,*_):
-        term=self.search.text().casefold()
+        term=search_text(self.search.text())
+        # One catalogue query per filter, rather than one lookup per visible file.
+        try:
+            tagged=matching_keys(self.db.conn,term) if term else set()
+            favorites=favorite_paths(self.db.conn) if self.filter_mode=='favorite' else None
+        except Exception as e:
+            logging.exception('Search query failed');self.count.setText('搜尋失敗');return self.error(e)
         # A rename changes keys, not image content. Retain bounded
         # existing icons and rebind them to the new model indexes.
         cached=dict(list(self.thumbs.items())[-self.gallery.THUMB_LIMIT:])
-        self.gallery.setUpdatesEnabled(False);self.gallery.clear()
-        self.thumbs={};self.gallery.clear_thumbnail_refs()
-        from PySide6.QtCore import QPersistentModelIndex
-        mode=getattr(self,'sort_mode','name')
-        def modified(p):return self.file_stats.get(str(p),(0,0))[1]
-        ordered=sorted(self.paths,key=modified if mode=='modified' else lambda p:p.name.casefold(),reverse=mode in ('modified','name_desc'))
-        for p in ordered:
-            if self.ext_filter is not None and p.suffix.lower() not in self.ext_filter:continue
-            rec=self.db.get_photo(p) if self.filter_mode=='favorite' or term else None
-            if self.filter_mode=='favorite' and not (rec and rec['favorite']):continue
-            if term and term not in p.name.casefold() and not any(term in t.casefold() for t in (rec or {}).get('tags',[])):continue
-            item=QListWidgetItem(p.name); item.setData(Qt.ItemDataRole.UserRole,str(p)); item.setToolTip(str(p));icon=cached.get(str(p))
-            self.gallery.addItem(item)
-            if icon is not None:
-                self.gallery.remember_thumbnail(str(p),icon,QPersistentModelIndex(self.gallery.indexFromItem(item)),self.thumbs)
-            elif p.suffix.lower() in VIDEO:item.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
-        self.gallery.setUpdatesEnabled(True);self.refresh_details(); self.count.setText(f'{self.gallery.count():,} 個媒體檔案｜Ctrl + 滾輪縮放')
+        self.gallery.setUpdatesEnabled(False)
+        try:
+            self.gallery.clear()
+            self.thumbs={};self.gallery.clear_thumbnail_refs()
+            from PySide6.QtCore import QPersistentModelIndex
+            mode=getattr(self,'sort_mode','name')
+            def modified(p):return self.file_stats.get(str(p),(0,0))[1]
+            ordered=sorted(self.paths,key=modified if mode=='modified' else lambda p:p.name.casefold(),reverse=mode in ('modified','name_desc'))
+            for p in ordered:
+                if self.ext_filter is not None and p.suffix.lower() not in self.ext_filter:continue
+                if favorites is not None and path_key(p) not in favorites:continue
+                if self.catalog_search and (not term or path_key(p) not in tagged):continue
+                if not self.catalog_search and not file_matches(p,term,tagged):continue
+                item=QListWidgetItem(p.name); item.setData(Qt.ItemDataRole.UserRole,str(p)); item.setToolTip(str(p));icon=cached.get(str(p))
+                self.gallery.addItem(item)
+                if icon is not None:
+                    self.gallery.remember_thumbnail(str(p),icon,QPersistentModelIndex(self.gallery.indexFromItem(item)),self.thumbs)
+                elif p.suffix.lower() in VIDEO:item.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
+        finally:self.gallery.setUpdatesEnabled(True)
+        self.refresh_details();self._result_count()
     def details_active(self):return self.browser_stack.currentWidget() is self.detail_table
     def set_view_mode(self,mode):
         if self.busy:return
@@ -949,7 +1086,7 @@ class Browser(QMainWindow):
         self.selection_epoch+=1;self.selection_timer.start()
     def selection_changed(self):
         self.selection_epoch+=1;epoch=self.selection_epoch;paths=self.selected()
-        self.count.setText(f'{self.gallery.count():,} 個媒體檔案｜已選取 {len(paths):,} 個｜Ctrl + 滾輪縮放')
+        self._result_count(len(paths))
         self.preview_label.clear()
         for t in self.info_pages:t.clear()
         if not paths or self.busy or getattr(self,'renaming',False):return
@@ -1028,12 +1165,40 @@ class Browser(QMainWindow):
     def favorite(self,on):
         if self.selected():
             self.db.batch_update(self.selected(),favorite=on)
-            if self.collection:self.open_favorites()
+            if self.collection and not self.catalog_search:self.open_favorites()
             elif self.filter_mode=='favorite':self.populate()
             else:self.selection_changed()
     def tag(self):
-        tags,ok=QInputDialog.getText(self,'TAG','輸入標籤，以逗號分隔')
-        if ok and self.selected():self.db.batch_update(self.selected(),add_tags=[t.strip() for t in tags.split(',') if t.strip()]);self.selection_changed()
+        paths=self.selected()
+        if not paths:return self.error('請先選取照片')
+        try:
+            current=self.db.get_tags_for_paths(paths)
+            dialog=TagEditorDialog(self,paths,current)
+            if dialog.exec()!=QDialog.DialogCode.Accepted:return
+            values=dialog.tags();mode=dialog.mode()
+            if mode==TagEditorDialog.APPEND:
+                if not values:return
+                count=self.db.batch_update(paths,add_tags=values)
+                action='已追加'
+            else:
+                has_existing=any(current.get(str(p.resolve()),[]) for p in paths)
+                if not values and has_existing:
+                    answer=QMessageBox.question(
+                        self,'清除 TAG','輸入內容是空白。確定要清除所有選取照片的 TAG？',
+                        QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
+                    )
+                    if answer!=QMessageBox.StandardButton.Yes:return
+                count=self.db.batch_set_tags(paths,values)
+                action='已更新' if values else '已清除'
+        except Exception as e:
+            logging.exception('TAG edit failed')
+            return self.error(e)
+        if self.catalog_search:self._search_changed()
+        elif search_text(self.search.text()):self.populate()
+        else:self.selection_changed()
+        suffix='、'.join(values) if values else '全部 TAG'
+        self.statusBar().showMessage(f'{action} {count:,} 張照片的 TAG：{suffix}',6000)
     def rating(self):
         n,ok=QInputDialog.getInt(self,'評等','星數（0–5）',0,0,5)
         if ok and self.selected():self.db.batch_update(self.selected(),rating=n);self.selection_changed()
@@ -1045,7 +1210,7 @@ class Browser(QMainWindow):
         finally:m.deleteLater()
     def make_context_menu(self):
         m=QMenu(self)
-        groups=[('大圖','外部開啟'),('剪下','複製','貼上','移動到資料夾'),('全選','取消選取','反向選取'),('重新命名','批次重新命名','刪除'),('複製影像','複製路徑','在檔案總管開啟'),('加入愛心','取消愛心','加入 TAG','評等'),('複製並整理…','修改 JPEG 拍攝日期…','重複照片檢查','複製詳細資訊','選取匯出')]
+        groups=[('大圖','外部開啟'),('剪下','複製','貼上','移動到資料夾'),('全選','取消選取','反向選取'),('重新命名','批次重新命名','刪除'),('複製影像','複製路徑','在檔案總管開啟'),('加入愛心','取消愛心','編輯 TAG…','評等'),('批次改名與歸檔…','修改 JPEG 拍攝日期…','重複照片檢查','複製詳細資訊','選取匯出')]
         for group in groups:
             if m.actions():m.addSeparator()
             for label in group:m.addAction(self.commands[label])
@@ -1061,14 +1226,24 @@ class Browser(QMainWindow):
             if idx.isValid():self.rename_tree_folder(Path(self.fs.filePath(idx)))
             return
         paths=self.selected()
-        if len(paths)!=1:return self.error('F2 請選取一個檔案；多檔請使用工具 → 批次改檔名')
+        if len(paths)!=1:return self.error('F2 請選取一個檔案；多檔請使用工具 → 批次重新命名')
         stem,ok=QInputDialog.getText(self,'重新命名','新檔名（保留副檔名）',text=paths[0].stem)
         if ok:self.apply_rename(paths,[stem])
     def rename_batch(self):
         paths=sorted(self.selected(),key=lambda p:str(p).casefold())
         if not paths:return self.error('請先選取檔案')
-        prefix,ok=QInputDialog.getText(self,'批次重新命名','新檔名前綴（自動追加流水號）')
-        if ok and prefix:self.apply_rename(paths,[f'{prefix}_{i:03d}' for i in range(1,len(paths)+1)])
+        from batch_rename_dialog import BatchRenameDialog
+        from batch_rename_rules import stems_for
+        dialog=BatchRenameDialog(self,paths)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
+        template,start,digits,date,capture=dialog.options()
+        def names():
+            def capture_date(p):
+                value=read_metadata(p).capture_date
+                if not value or value=='Unknown_Date':raise ValueError('無拍攝日期：'+p.name)
+                return value[:10].replace(':','-')
+            return stems_for(paths,template,start,digits,date,date_reader=capture_date if capture else None)
+        self._rename_work(names,lambda stems:self.apply_rename(paths,stems),'準備命名規則…')
     def _rename_work(self, fn, after, message, control=None, failed=None):
         if self.busy:return self.error('請等待目前作業完成')
         self.close_viewer()
@@ -1161,10 +1336,27 @@ class Browser(QMainWindow):
         saved_scroll=self.gallery.verticalScrollBar().value()
         old_block=self.gallery.blockSignals(True)
         try:
-            self.populate()
-            for i in range(self.gallery.count()):
-                item=self.gallery.item(i)
-                if item.data(Qt.ItemDataRole.UserRole) in chosen:item.setSelected(True)
+            # Simple unfiltered icon/list view: when the sort order is unchanged,
+            # update names in place and retain selection, icons and model indexes.
+            # Other cases deliberately use the proven full refresh path.
+            from batch_rename_rules import unchanged_gallery_order
+            fast=(not self.details_active() and self.filter_mode=='all' and not self.search.text() and
+                  unchanged_gallery_order(self.paths,self.file_stats,self.ext_filter,getattr(self,'sort_mode','name'),
+                    (self.gallery.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.gallery.count())),remap))
+            if fast:
+                self.gallery.setUpdatesEnabled(False)
+                try:
+                    for i in range(self.gallery.count()):
+                        item=self.gallery.item(i);key=item.data(Qt.ItemDataRole.UserRole)
+                        if key in remap:
+                            path=remap[key];item.setText(Path(path).name);item.setData(Qt.ItemDataRole.UserRole,path);item.setToolTip(path)
+                    self.gallery.thumbnail_refs={remap.get(k,k):v for k,v in self.gallery.thumbnail_refs.items()}
+                finally:self.gallery.setUpdatesEnabled(True)
+            else:
+                self.populate()
+                for i in range(self.gallery.count()):
+                    item=self.gallery.item(i)
+                    if item.data(Qt.ItemDataRole.UserRole) in chosen:item.setSelected(True)
             self.gallery.verticalScrollBar().setValue(saved_scroll)
         finally:
             self.gallery.blockSignals(old_block)
@@ -1182,25 +1374,65 @@ class Browser(QMainWindow):
         v=QFileDialog.getExistingDirectory(self,'選擇目的資料夾',str(self.folder))
         if v and in_recovery(Path(v)):self.error('禁止選擇復原區');return None
         return Path(v) if v else None
-    def naming_dialog(self,dated=True, allow_move=False, *, smoke=False):
-        d=QDialog(self);d.setWindowTitle('檔名與資料夾整理設定');d.resize(650,570);f=QFormLayout(d);fields=[QLineEdit() for _ in range(4)]
+    def naming_dialog(self,dated=True, allow_move=False, *, smoke=False, archive_paths=None):
+        archive=archive_paths is not None
+        d=QDialog(self);d.setWindowTitle('批次改名與歸檔 - PRISMORA' if archive else '檔名與資料夾整理設定');d.resize(1120 if archive else 720,700)
+        if archive:d.setObjectName('archiveNamingDialog')
+        outer=QVBoxLayout(d);row=QHBoxLayout();outer.addLayout(row,1)
+        scroll=QScrollArea();scroll.setWidgetResizable(True);form=QWidget();f=QFormLayout(form);scroll.setWidget(form);row.addWidget(scroll,3)
+        fields=[QLineEdit() for _ in range(4)]
+        destination=QLineEdit();destination.setReadOnly(True);destination.setObjectName('archiveDestination')
+        operation=QComboBox();operation.setObjectName('archiveOperation');operation.addItems(['複製到照片庫（保留來源）','移動到照片庫（原位置移走，可復原）'])
+        if archive:
+            f.addRow(QLabel(f'本次處理 {len(archive_paths):,} 個檔案'))
+            f.addRow('操作方式',operation)
+            choose_dest=QPushButton('選擇照片庫…');dest_row=QHBoxLayout();dest_row.addWidget(destination,1);dest_row.addWidget(choose_dest);f.addRow('目的資料夾',dest_row)
+            def pick_destination():
+                chosen=self.destination()
+                if chosen is not None:destination.setText(str(chosen))
+            choose_dest.clicked.connect(pick_destination)
+        template=QLineEdit();template.setObjectName('archiveTemplate');template.setPlaceholderText('空白使用原有命名規則；例如 %D_旅行_%N');f.addRow('檔名模板',template)
+        hint=QLabel('* 原檔名｜%D 日期｜%N 流水號；模板先套用，再套用下方尋找取代、前後綴及進階規則。');hint.setWordWrap(True);f.addRow(hint)
+        start=QSpinBox();start.setObjectName('archiveStart');start.setRange(0,999999999);start.setValue(1);f.addRow('起始流水號',start)
+        digits=QSpinBox();digits.setObjectName('archiveDigits');digits.setRange(1,9);digits.setValue(3);f.addRow('流水號位數',digits)
         for label,w in zip(['前綴','後綴','尋找字串','取代為'],fields):f.addRow(label,w)
-        date=QCheckBox('依日期重新命名（含流水號）');date.setChecked(dated);f.addRow(date);regex=QCheckBox('正規表示式');f.addRow(regex);seq=QCheckBox('追加流水號');f.addRow(seq)
-        layout=QComboBox();layout.addItems(['依日期命名選項','不建立子資料夾','年／完整日期','年／月','自訂','僅年份','僅完整日期','媒體類型／年／完整日期']);f.addRow('資料夾層級',layout)
+        date=QCheckBox('預設日期命名及分類（模板非空時檔名以模板為準）');date.setChecked(dated);f.addRow(date);regex=QCheckBox('正規表示式');f.addRow(regex);seq=QCheckBox('追加流水號');f.addRow(seq)
+        layout=QComboBox();layout.setObjectName('archiveLayout');layout.addItems(['依日期命名選項','不建立子資料夾','年／完整日期','年／月','自訂','僅年份','僅完整日期','媒體類型／年／完整日期']);f.addRow('資料夾層級',layout)
         custom=QLineEdit('{YYYY}/{DATE}');f.addRow('自訂層級',custom);f.addRow(QLabel('欄位：{YYYY} {MM} {DD} {DATE} {YM} {TYPE} {EXT} {LOCATION} {CATEGORY}'))
         location=QLineEdit();location.setPlaceholderText('選填，例如：竹北；不自動定位');f.addRow('地點',location)
         category=QLineEdit();category.setPlaceholderText('選填，例如：旅行');f.addRow('分類',category)
-        override=QLineEdit();override.setPlaceholderText('YYYY-MM-DD（選填，僅影響名稱）');f.addRow('指定日期',override)
+        override=QLineEdit();override.setObjectName('archiveDate');override.setPlaceholderText('YYYY-MM-DD（選填，僅影響名稱）');f.addRow('指定日期',override)
         move=QCheckBox('移動原檔（不保留原位置，可復原）');move.setVisible(allow_move);f.addRow(move)
         advanced=[];rule_btn=QPushButton('進階規則鏈（0）');f.addRow(rule_btn)
-        sample=(self.selected() or [Path('IMG_001.JPG')])[0];preview=QLabel();preview.setWordWrap(True);f.addRow('命名範例',preview)
+        sample=(list(archive_paths[:1]) if archive else self.selected()) or [Path('IMG_001.JPG')];sample=sample[0];preview=QLabel();preview.setWordWrap(True);f.addRow('命名範例',preview)
+        live=None
+        if archive:
+            pane=QVBoxLayout();row.addLayout(pane,4);heading=QLabel('即時預覽（前 50 個媒體群組；日期為示例，下一步讀取實際日期及檢查全部衝突）');heading.setWordWrap(True);pane.addWidget(heading)
+            live=QTableWidget(0,2);live.setObjectName('archiveLivePreview');live.setHorizontalHeaderLabels(['原始檔名','目的相對路徑']);live.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);live.horizontalHeader().setStretchLastSection(True);pane.addWidget(live,1)
+            from takeout import media_groups
+            from itertools import islice
+            examples=tuple(islice(media_groups(archive_paths),50))
         def current():
-            return dict(zip(('prefix','suffix','old','replacement'),[w.text() for w in fields]))|{'dated':date.isChecked(),'regex':regex.isChecked(),'sequence':seq.isChecked(),'layout':layout.currentIndex(),'custom':custom.text(),'date_override':override.text().strip(),'location':location.text().strip(),'category':category.text().strip(),'rules':advanced[:]}
+            return dict(zip(('prefix','suffix','old','replacement'),[w.text() for w in fields]))|{'dated':date.isChecked(),'regex':regex.isChecked(),'sequence':seq.isChecked(),'layout':layout.currentIndex(),'custom':custom.text(),'date_override':override.text().strip(),'location':location.text().strip(),'category':category.text().strip(),'rules':advanced[:],'template':template.text(),'start':start.value(),'digits':digits.value()}
         def refresh(*_):
             custom.setEnabled(layout.currentIndex()==4)
+            start.setEnabled('%N' in template.text());digits.setEnabled('%N' in template.text())
             try:
-                namer=profile_namer(current());preview.setText('有日期：'+namer(sample,0,'2024:02:29 12:00:00')+'\n未知日期：'+namer(sample,0,None))
-            except Exception as e:preview.setText('規則錯誤：'+str(e))
+                namer=profile_namer(current());known=namer(sample,0,'2024:02:29 12:00:00')
+                try:unknown=namer(sample,0,None)
+                except ValueError:unknown='未取得拍攝日期時停止，請指定日期'
+                preview.setText('有日期：'+known+'\n未知日期：'+unknown)
+                if live is not None:
+                    rows=[]
+                    for i,group in enumerate(examples):
+                        rel=Path(namer(group[0],i,'2024:02:29 12:00:00'))
+                        for path in group:rows.append((path.name,str(rel if path==group[0] else rel.with_suffix(path.suffix))))
+                    live.setRowCount(len(rows))
+                    for i,values in enumerate(rows):
+                        for j,value in enumerate(values):live.setItem(i,j,QTableWidgetItem(value))
+            except Exception as e:
+                preview.setText('規則錯誤：'+str(e))
+                if live is not None:live.setRowCount(0)
         def edit_rules():
             dlg=RuleEditor(d,self.presets,advanced,sample)
             if dlg.exec()==QDialog.DialogCode.Accepted:advanced[:]=dlg.rules;rule_btn.setText(f'進階規則鏈（{len(advanced)}）');refresh()
@@ -1208,6 +1440,7 @@ class Browser(QMainWindow):
         def apply(p):
             p=validate_profile(p)
             for k,w in zip(('prefix','suffix','old','replacement'),fields):w.setText(p[k])
+            template.setText(p['template']);start.setValue(p['start']);digits.setValue(p['digits']);operation.setCurrentIndex(0)
             date.setChecked(p['dated']);regex.setChecked(p['regex']);seq.setChecked(p['sequence']);layout.setCurrentIndex(p['layout']);custom.setText(p['custom']);override.setText(p['date_override']);location.setText(p['location']);category.setText(p['category']);advanced[:]=p['rules'];rule_btn.setText(f'進階規則鏈（{len(advanced)}）');move.setChecked(False);refresh()
         def choose(title):
             data=self.profiles.load()
@@ -1235,18 +1468,29 @@ class Browser(QMainWindow):
         for label,fn in [('儲存完整範本',save_profile),('載入完整範本',load_profile),('刪除範本',delete_profile)]:
             btn=QPushButton(label);btn.clicked.connect(fn);bar.addWidget(btn)
         f.addRow(bar);f.addRow(QLabel('範本保存命名、資料夾、地點、分類及指定日期；移除來源選項不保存，載入時一律取消。'))
-        for w in fields+[custom,override,location,category]:w.textChanged.connect(refresh)
+        for w in fields+[custom,override,location,category,template]:w.textChanged.connect(refresh)
+        start.valueChanged.connect(refresh);digits.valueChanged.connect(refresh)
         for w in [date,regex,seq]:w.toggled.connect(refresh)
         layout.currentIndexChanged.connect(refresh);refresh()
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
         def accept_checked():
-            try:validate_profile(current())
-            except Exception as e:return QMessageBox.warning(d,'命名規則無效',str(e))
+            try:
+                validate_profile(current())
+                if archive:
+                    if not destination.text():raise ValueError('請選擇目的照片庫')
+                    target=reject_links(Path(destination.text()))
+                    if not target.is_dir() or in_recovery(target):raise ValueError('目的照片庫無效')
+                    if target==STATE.resolve() or STATE.resolve() in target.parents or target in STATE.resolve().parents:raise ValueError('禁止使用包含程式內部資料的目的地')
+                    # This is a UI-only lexical overlap check. The background planners recheck every path/link.
+                    inside=[p.is_relative_to(target) for p in archive_paths]
+                    if any(inside) and (operation.currentIndex()==0 or not all(inside)):raise ValueError('來源與目的地重疊；只有全部來源位於目的地內的原地移動可執行')
+            except Exception as e:return QMessageBox.warning(d,'命名或目的地設定無效',str(e))
             d.accept()
-        buttons.accepted.connect(accept_checked);buttons.rejected.connect(d.reject);f.addRow(buttons)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText('檢查並預覽' if archive else '確定');buttons.accepted.connect(accept_checked);buttons.rejected.connect(d.reject);outer.addWidget(buttons)
         if smoke:
             apply({'prefix':'Smoke_','suffix':'','old':'','replacement':'','dated':True,'regex':False,'sequence':False,'layout':4,'custom':'{LOCATION}/{CATEGORY}/{YYYY}','location':'Family','category':'Trip','date_override':'2024-02-29','rules':[]});assert 'Family' in preview.text() and 'Smoke_' in preview.text();assert not move.isChecked();return profile_namer(current())
         if d.exec()!=QDialog.DialogCode.Accepted:return None
+        if archive:return Path(destination.text()),operation.currentIndex()==1,profile_namer(current())
         self.remove_source=allow_move and move.isChecked();return profile_namer(current())
     def preview(self,headers,rows,title,notice=None,*,media_paths=None):
         if media_paths is not None and len(media_paths)!=len(rows):raise ValueError("預覽媒體與資料列不符")
@@ -1303,7 +1547,7 @@ class Browser(QMainWindow):
             if cleanup:cleanup()
             self.error(e+'\n如操作部分完成，請檢查目的及復原區，並從復原整理查看紀錄。')
         self.work(fn,ok,bad)
-    def copy_plan(self,sources,dest,namer,meta=None,groups=None,cleanup=None,restore_metadata=False,expected_hashes=None,preserve=None,*,confirm_preview=True,read_dates=True):
+    def copy_plan(self,sources,dest,namer,meta=None,groups=None,cleanup=None,restore_metadata=False,expected_hashes=None,preserve=None,*,confirm_preview=True,read_dates=True,archive=False):
         if self.busy:
             if cleanup:cleanup()
             return self.error('已有操作正在執行')
@@ -1321,7 +1565,7 @@ class Browser(QMainWindow):
                 if cleanup:cleanup()
                 return
             plan,matched=value
-            if confirm_preview and not self.preview(['來源','目的','警告'],[(a.source,matched.get(a.source,a.dest),'相同內容，略過' if a.source in matched else a.warning) for a in plan],'匯入／整理預覽', 'JPEG 副本補寫缺失日期及 GPS；保留既有 EXIF，非 JPEG 原樣複製。來源不變。' if restore_metadata else ('可選取前 1,000 筆暫存媒體預覽；同名不同內容續號保留，不修改手機。' if usb else None),**({'media_paths':[a.source for a in plan]} if usb else {})):
+            if confirm_preview and not self.preview(['來源','目的','警告'],[(a.source,matched.get(a.source,a.dest),'相同內容，略過' if a.source in matched else a.warning) for a in plan],('複製並歸檔預覽' if archive else '匯入／整理預覽'), 'JPEG 副本補寫缺失日期及 GPS；保留既有 EXIF，非 JPEG 原樣複製。來源不變。' if restore_metadata else ('可選取前 1,000 筆暫存媒體預覽；同名不同內容續號保留，不修改手機。' if usb else ('依預覽新檔名複製至照片庫，原始檔名與路徑保留；同名異內容另編號，不覆寫。' if archive else None)),**({'media_paths':[a.source for a in plan]} if usb else {})):
                 if cleanup:cleanup()
                 return
             def done(results):
@@ -1339,40 +1583,42 @@ class Browser(QMainWindow):
                 raise ValueError('USB 暫存檔在預覽前發生變更，停止匯入。')
             return plan,find_existing_imports(plan,dest,cancel=cancel,progress=report) if usb else {}
         run(build_plan,planned)
-    def copy_organize(self):self.copy_selected(True)
-    def export_selected(self):self.copy_selected(False)
-    def copy_selected(self,dated):
+    def archive_selected(self):
+        if self.busy:return self.error('已有操作正在執行')
         paths=self.selected()
         if not paths:
-            if not self.paths:return self.error('沒有可整理檔案')
-            if QMessageBox.question(self,'整理全部顯示檔案','未選取檔案，是否整理目前篩選結果的全部檔案？',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+            if not self.gallery.count():return self.error('沒有可歸檔的檔案')
+            if QMessageBox.question(self,'批次改名與歸檔','未選取檔案，是否處理目前篩選結果的全部檔案？',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
             paths=[Path(self.gallery.item(i).data(Qt.ItemDataRole.UserRole)) for i in range(self.gallery.count())]
-        if not paths:return self.error('沒有可整理檔案')
-        if dated:
-            paths=self.choose_organize_paths(paths)
-            if not paths:return
-        dst=self.destination()
-        if dst is None:return
-        namer=self.naming_dialog(dated,allow_move=dated)
-        if namer:
-            if self.remove_source:self.organize_plan(paths,dst,namer,False)
-            else:self.copy_plan(paths,dst,namer)
-    def organize_here(self,dated=True):
-        if self.collection:return self.error("請返回原始資料夾執行原地整理。")
-        paths=self.selected()
-        if not paths:return self.error('請先選取照片')
         paths=self.choose_organize_paths(paths)
         if not paths:return
-        namer=self.naming_dialog(dated)
-        if namer:self.organize_plan(paths,self.folder,namer,True)
+        # Freeze deterministic ordering and keep one continuous approved plan.
+        paths=tuple(sorted(paths,key=lambda p:(str(p).casefold(),str(p))))
+        settings=self.naming_dialog(True,archive_paths=paths)
+        if settings is None:return
+        dst,move,namer=settings
+        if move:
+            in_place=all(p.is_relative_to(dst) for p in paths)
+            self.organize_plan(paths,dst,namer,in_place)
+        else:self.copy_plan(paths,dst,namer,archive=True)
+    def export_selected(self):
+        paths=self.selected()
+        if not paths:
+            if not self.gallery.count():return self.error('沒有可匯出的檔案')
+            if QMessageBox.question(self,'匯出全部顯示檔案','未選取檔案，是否匯出目前篩選結果的全部檔案？',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+            paths=[Path(self.gallery.item(i).data(Qt.ItemDataRole.UserRole)) for i in range(self.gallery.count())]
+        dst=self.destination()
+        if dst is None:return
+        namer=self.naming_dialog(False)
+        if namer:self.copy_plan(paths,dst,namer)
     def organize_plan(self,paths,dst,namer,in_place):
         cancel=threading.Event();progress=[('整理規劃',0,len(paths),'')]
         def report_plan(n,total,path):progress[0]=('整理規劃',n,total,path)
         def planned(plan):
             if cancel.is_set():return
             if not plan:return self.error('沒有需要改名或整理的檔案')
-            if not self.preview(['來源','目的'],[(a.source,a.dest) for a in plan],'可復原整理預覽','同磁碟直接移動並記錄原路徑；跨磁碟先驗證複製再保留復原原檔。不覆寫。'):return
-            if QMessageBox.question(self,'再次確認','確定整理？同磁碟直接移動；跨磁碟保留復原原檔。請先使用照片副本測試。')!=QMessageBox.StandardButton.Yes:return
+            if not self.preview(['來源','目的'],[(a.source,a.dest) for a in plan],'移動並歸檔預覽（可復原）','同磁碟直接移動並記錄原路徑；跨磁碟先驗證複製再保留復原原檔。不覆寫。'):return
+            if QMessageBox.question(self,'再次確認移動','確定依預覽改名並移走原位置檔案？同磁碟直接移動；跨磁碟保留復原原檔。請先使用照片副本測試。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
             progress[0]=('整理驗證',0,len(plan),'')
             def report(n,total,path):progress[0]=('照片重整',n,total,path)
             def preflight(n,total,path):progress[0]=('整理驗證',n,total,path)
@@ -1393,7 +1639,7 @@ class Browser(QMainWindow):
         if ok and QMessageBox.question(self,'復原確認','還原原路徑？已變更或有衝突的檔案會保留並停止。')==QMessageBox.StandardButton.Yes:
             self.begin(lambda:self.organizer.undo(logs[choices.index(chosen)]),lambda rows:(QMessageBox.information(self,'復原結果',f'已復原 {len(rows)} 筆。'),self.open_folder(self.folder,False)))
     def find_duplicates(self):
-        from auto_dedup import plan_duplicates,recycle_duplicates
+        from auto_dedup import plan_duplicates,recycle_after_readers
         if self.busy:return
         if os.name!='nt':return self.error('僅支援 Windows 資源回收筒')
         from recycle_backend import recycle_only
@@ -1401,16 +1647,28 @@ class Browser(QMainWindow):
         def ready(plan):
             if not plan:return QMessageBox.information(self,'重複照片','沒有完全相同的照片')
             if QMessageBox.question(self,'自動清理重複檔案',f'將 {len(plan)} 個完全相同的重複檔案移至資源回收筒，每組保留一份。確定？',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
-            def done(result):
-                moved,errors=result
-                self._refresh_deleted_paths(moved)
-                QMessageBox.information(self,'重複檔案清理結果',f'已回收 {len(moved)} 個，保留未處理 {len(errors)} 個。')
-            cancel=threading.Event();progress=[(0,len(plan),None)]
-            def report(n,total,path):progress[0]=(n,total,path)
-            self._rename_work(lambda:recycle_duplicates(plan,recycle_only,cancel=cancel,progress=report),done,'正在清理重複檔案…',control=(cancel,progress))
+            self._execute_duplicate_plan(plan,recycle_only,recycle_after_readers)
         cancel=threading.Event();progress=[(0,0,None)]
         def report(n,total,path):progress[0]=(n,total,path)
         self._rename_work(lambda:plan_duplicates(paths,self.folder,cancel=cancel,progress=report),lambda plan:ready(plan) if not cancel.is_set() else None,'正在比對重複檔案…',control=(cancel,progress))
+    def _execute_duplicate_plan(self,plan,trash,execute=None):
+        if self.busy:return self.error('已有操作正在執行')
+        if execute is None:
+            from auto_dedup import recycle_after_readers as execute
+        plan=tuple(plan)
+        self._quiesce_recycle_readers()
+        cancel=threading.Event();progress=[(0,len(plan),None)]
+        def report(n,total,path):progress[0]=(n,total,path)
+        def done(result):
+            moved,errors=result
+            logging.info('Dedup UI refresh begin: %d recycled, %d retained',len(moved),len(errors))
+            self._refresh_deleted_paths(moved)
+            if not moved:self.selection_changed()
+            logging.info('Dedup UI refresh complete')
+            details='\n'.join(f'{p.name}: {e}' for p,e in errors[:20])
+            QMessageBox.information(self,'重複檔案清理結果',f'已回收 {len(moved)} 個，保留未處理 {len(errors)} 個。'+('\n'+details if details else ''))
+            logging.info('Dedup result dialog closed')
+        self._rename_work(lambda:execute(plan,trash,self.media_pool.waitForDone,cancel=cancel,progress=report),done,'正在清理重複檔案…',control=(cancel,progress),failed=self.selection_changed)
     def undo_duplicates(self):
         logs=self.duplicates.recent()
         if not logs:return self.error('沒有重複照片清除紀錄')
@@ -1539,66 +1797,113 @@ class Browser(QMainWindow):
         paths=self.selected()
         if not paths:return self.error('請先選取 JPEG 照片')
         if any(p.suffix.lower() not in ('.jpg','.jpeg') for p in paths):return self.error('本版只支援 JPEG 寫入，請勿混選其他格式')
-        value,ok=QInputDialog.getText(self,'修改拍攝日期（另存副本）','YYYY:MM:DD HH:MM:SS',text=datetime.datetime.now().strftime('%Y:%m:%d %H:%M:%S'))
+        value,ok=QInputDialog.getText(self,'修改拍攝日期（原地更新）','YYYY:MM:DD HH:MM:SS',text=datetime.datetime.now().strftime('%Y:%m:%d %H:%M:%S'))
         if not ok:return
         try:value=normalized_date(value)
         except Exception as e:return self.error(e)
-        dst=self.destination()
-        if dst is None:return
-        def plan():
-            rows=[];seen=set()
-            for p in paths:
-                a=reject_links(p);b=reject_links(dst/p.name);k=str(b).casefold()
-                if in_recovery(a) or in_recovery(b) or b.exists() or k in seen:raise ValueError('目的同名或復原區，不覆寫')
-                rows.append((a,b,compute_sha256(a)));seen.add(k)
-            return rows
         def planned(rows):
-            if not self.preview(['原始照片','修正後副本','拍攝日期'],[(a,b,value) for a,b,_ in rows],'JPEG 日期修改預覽','只另存副本；原始照片不變、不重新壓縮。'):return
+            if not self.preview(['原始照片','原拍攝日期','新拍攝日期'],[(p,old or '未知',value) for p,_,_,old in rows],'JPEG 日期修改預覽','確認後直接更新原始 JPEG；保留檔名及資料夾，不重新壓縮。成功不產生副本；失敗可能保留復原暫存。'):return
+            cancel=threading.Event();progress=[(0,len(rows),None)]
+            def report(n,total,p):progress[0]=(n,total,p)
             def execute():
-                for a,b,h in rows:
-                    if b.exists() or compute_sha256(a)!=h:raise ValueError('預覽後檔案變更，請重新預覽')
-                return [publish_edit(a,b,self.engine,captured=value,expected_sha=h) for a,b,h in rows]
-            self.begin(execute,lambda r:QMessageBox.information(self,'日期修改完成',f'已驗證 {len(r)} 張 JPEG 副本；原始照片保留。'))
-        self.begin(plan,planned)
+                if not self.media_pool.waitForDone(15000):raise OSError('影像讀取尚未停止，未修改照片')
+                return apply_dates(rows,value,cancel=cancel,progress=report)
+            def finished(result):
+                done,error=result;index_errors=[]
+                for p,h,changed in done:
+                    if changed:
+                        try:
+                            self.db.register_photo(p,sha256=h)
+                            st=p.stat();self.file_stats[str(p)]=(st.st_size,st.st_mtime)
+                        except Exception as e:index_errors.append(f'{p}: {e}')
+                self.detail_epoch+=1;self.selection_epoch+=1
+                self.refresh_details(clear_metadata=True);self.selection_changed()
+                message=f'已驗證 {len(done)} / {len(rows)} 張；原地更新 {sum(changed for _,_,changed in done)} 張。'
+                if error or index_errors:self.error(message+'\n'+'\n'.join(([error] if error else [])+index_errors[:10]))
+                else:QMessageBox.information(self,'日期修改完成',message)
+            self._rename_work(execute,finished,'正在原地更新拍攝日期…',control=(cancel,progress))
+        self._rename_work(lambda:plan_dates(paths,value),planned,'正在驗證 JPEG 拍攝日期…')
     def backup_folder(self):
         if self.busy:return self.error('請等待目前作業完成')
-        source=QFileDialog.getExistingDirectory(self,'備份來源資料夾',str(self.folder))
-        if not source:return
-        destination=QFileDialog.getExistingDirectory(self,'備份目的資料夾')
-        if not destination:return
+        # Use the Qt picker for backup only, avoiding first-use Windows shell
+        # integration. Stage markers help localize any remaining native crash.
+        logging.info('Backup UI: choose source')
+        try:
+            options=QFileDialog.Option.ShowDirsOnly|QFileDialog.Option.DontUseNativeDialog
+            source=QFileDialog.getExistingDirectory(self,'備份來源資料夾',str(self.folder),options=options)
+            if not source:return
+            logging.info('Backup UI: choose destination')
+            destination=QFileDialog.getExistingDirectory(self,'備份目的資料夾','',options=options)
+            if not destination:return
+        except Exception as exc:
+            logging.exception('Backup folder selection failed');return self.error(exc)
+        logging.info('Backup UI: confirmation')
         msg=f'來源：{source}\n目的：{destination}\n\n單向備份，保留相對路徑；相同內容略過，同名不同內容保留兩份。\n不修改來源、不覆寫或刪除目的端既有檔案。'
         if QMessageBox.question(self,'資料夾備份',msg)!=QMessageBox.StandardButton.Yes:return
-        cancel=threading.Event();progress=[(0,0,None)]
-        def report(n,total,path):progress[0]=(n,total,path)
+        cancel=threading.Event();progress=[('掃描來源',0,0,None)]
+        def report(phase,n,total,path):progress[0]=(phase,n,total,path)
         def finished(result):
             details=f'新複製：{result.copied:,}（其中保留新版本 {result.versioned:,}）\n相同略過：{result.identical:,}\n失敗：{len(result.errors):,}'
+            details+=f'\n\n掃描：{result.scan_seconds:.1f} 秒｜比對及備份：{result.transfer_seconds:.1f} 秒\n總耗時：{result.elapsed_seconds:.1f} 秒｜新複製：{result.copied_bytes/1048576:,.1f} MiB'
             if result.stopped:details+='\n'+result.stopped
             if result.errors:
                 details+='\n\n'+ '\n'.join(f'{p}：{reason}' for p,reason in result.errors[:10])+'\n詳細錯誤已寫入操作日誌。'
+            logging.info('Backup UI: result dialog')
             QMessageBox.information(self,'備份結果',details)
-        self._rename_work(lambda:backup(source,destination,cancel=cancel,progress=report,excluded=(STATE,)),finished,'資料夾備份中…',control=(cancel,progress))
+        def execute():
+            logging.info('Backup worker: started')
+            return backup(source,destination,cancel=cancel,phase_progress=report,excluded=(STATE,))
+        logging.info('Backup UI: dispatch worker')
+        self._rename_work(execute,finished,'資料夾備份中…',control=(cancel,progress))
     def sync(self):
-        a=QFileDialog.getExistingDirectory(self,'同步來源資料夾',str(self.folder));
-        if not a:return
-        b=QFileDialog.getExistingDirectory(self,'要同步的資料夾');
-        if not b:return
+        if self.busy:return self.error('請等待目前作業完成')
+        logging.info('Sync UI: choose source')
         try:
+            options=QFileDialog.Option.ShowDirsOnly|QFileDialog.Option.DontUseNativeDialog
+            a=QFileDialog.getExistingDirectory(self,'同步左側資料夾',str(self.folder),options=options)
+            if not a:return
+            logging.info('Sync UI: choose destination')
+            b=QFileDialog.getExistingDirectory(self,'同步右側資料夾','',options=options)
+            if not b:return
+        except Exception as exc:
+            logging.exception('Sync folder selection failed');return self.error(exc)
+        cancel=threading.Event();progress=[('同步預檢',0,0,None)]
+        def report(*v):progress[0]=v
+        def plan():
+            logging.info('Sync worker: validate roots and scan')
+            state=STATE.resolve()
             for p in (Path(a),Path(b)):
-                if in_recovery(p):raise ValueError("禁止同步復原區")
-                if p.resolve()==STATE.resolve() or p.resolve() in STATE.resolve().parents or STATE.resolve() in p.resolve().parents:raise ValueError('同步資料夾不可包含軟體的內部操作紀錄')
+                if in_recovery(p):raise ValueError('禁止同步復原區')
+                root=p.resolve()
+                if root==state or root in state.parents or state in root.parents:raise ValueError('同步資料夾不可包含軟體的內部操作紀錄')
             manager=FolderSyncManager(Path(a),Path(b),self.engine)
-        except Exception as e:return self.error(e)
-        def planned(rows):
+            return manager,manager.preview_supplement(cancel=cancel,progress=report)
+        def planned(value):
+            if cancel.is_set():return
+            manager,rows=value
+            from collections import Counter
+            counts=Counter(r[1] for r in rows)
             labels={'TO_RIGHT':'補充至右側','TO_LEFT':'補充至左側','CONFLICT':'同名異內容：保留兩側','IDENTICAL':'相同：略過'}
-            if self.preview(['相對路徑','操作'],[(r[0],labels.get(r[1],r[1])) for r in rows],'雙向差異預覽'):
-                self.begin(lambda:manager.execute_supplement(rows),lambda batch:QMessageBox.information(self,'同步完成',f'已補充 {len(batch.actions)} 個檔案；無刪除、無覆寫。'))
-        self.begin(manager.preview_supplement,planned)
+            notice=f'左→右 {counts["TO_RIGHT"]:,}｜右→左 {counts["TO_LEFT"]:,}｜相同 {counts["IDENTICAL"]:,}｜衝突 {counts["CONFLICT"]:,}。不刪除、不覆寫。'
+            logging.info('Sync UI: preview ready (%d rows)',len(rows))
+            if not self.preview(['相對路徑','操作'],[(r[0],labels.get(r[1],r[1])) for r in rows],'雙向差異預覽',notice):return
+            if not counts['TO_RIGHT'] and not counts['TO_LEFT']:
+                QMessageBox.information(self,'同步結果','沒有缺漏檔案；同名異內容保留兩側。');return
+            transfer_cancel=threading.Event();progress[0]=('重新驗證預覽',0,0,None)
+            def execute():
+                logging.info('Sync worker: execute approved supplement')
+                return manager.execute_supplement(rows,cancel=transfer_cancel,progress=report)
+            def finished(batch):
+                logging.info('Sync UI: result (%d copied)',len(batch.actions))
+                QMessageBox.information(self,'同步完成',f'已補充 {len(batch.actions):,} 個檔案；無刪除、無覆寫。')
+            self._rename_work(execute,finished,'安全同步中…',control=(transfer_cancel,progress))
+        self._rename_work(plan,planned,'同步差異掃描中…',control=(cancel,progress))
     def closeEvent(self,e):
         if self.busy:
             e.ignore()
             if self.usb_cancel is not None:self.cancel_usb();return
             return self.error('安全操作進行中，請等待完成再關閉。')
-        self.close_viewer();self.video_thumb.cancel();self.timer.stop();self.selection_timer.stop();self.result_timer.stop();self.media_pool.clear();self.media_pool.waitForDone();self.pool.clear();self.pool.waitForDone();self.usb_pool.clear();self.usb_pool.waitForDone();self.thumb_cache.close();self.db.close();e.accept()
+        self._leave_catalog_search();self.close_viewer();self.video_thumb.cancel();self.timer.stop();self.selection_timer.stop();self.result_timer.stop();self.media_pool.clear();self.media_pool.waitForDone();self.pool.clear();self.pool.waitForDone();self.usb_pool.clear();self.usb_pool.waitForDone();self.thumb_cache.close();self.db.close();e.accept()
 
 def main():
     STATE.mkdir(parents=True,exist_ok=True)
@@ -1610,6 +1915,7 @@ def main():
         if '--smoke' in sys.argv and sys.stderr is not None:traceback.print_exception(t,v,tb,file=sys.stderr)
     sys.excepthook=log_exception
     app=QApplication(sys.argv);app.setStyle('Fusion');
+    dialog_chrome=install_dialog_chrome(app)
     bundled=ASSETS/'NotoSansTC-Regular.ttf'
     font_id=QFontDatabase.addApplicationFont(str(bundled)) if bundled.exists() else -1
     bundled_families=QFontDatabase.applicationFontFamilies(font_id) if font_id>=0 else []
@@ -1655,12 +1961,20 @@ def main():
     except Exception as exc:
         QMessageBox.critical(None,'安全復原停止',str(exc))
         return 1
-    w=Browser(lock_manager);w.show()
+    w=Browser(lock_manager);w.place_startup_window();w.showMaximized()
     if '--smoke' in sys.argv:
         import tempfile
         with tempfile.TemporaryDirectory(prefix='pm_gui_smoke_') as d:
-            from gui_qa import verify_chrome
+            from gui_qa import verify_chrome, verify_dialog_chrome, verify_window_placement
+            app.processEvents()
+            assert w.isMaximized() and not w.isFullScreen(), 'Browser must start maximized, not fullscreen'
+            assert w.menuBar().isVisible(), 'Startup menu must remain visible'
+            print('Browser startup maximized with menus PASS',flush=True)
+            # Chrome QA requires a normal window for its resize and maximize/restore checks.
+            w.showNormal();app.processEvents()
+            verify_window_placement(w,app)
             verify_chrome(w,app,Path(os.environ.get('PM_QA_OUTPUT',d)))
+            verify_dialog_chrome(w,app)
             about=create_about(w)
             about.show();app.processEvents()
             assert PRODUCT_NAME in w.windowTitle() and 'Beta' in w.windowTitle()
@@ -1681,10 +1995,21 @@ def main():
             tools_menu=next(a.menu() for a in w.menuBar().actions() if a.text()=='工具')
             assert all(w.commands[n] in tools_menu.actions() for n in ('批次重新命名','影像編輯器','資料夾備份'))
             organize_menu=next(a.menu() for a in w.menuBar().actions() if a.text()=='整理')
-            assert w.commands['重複照片檢查'] in organize_menu.actions()
+            assert all(w.commands[n] in organize_menu.actions() for n in ('批次改名與歸檔…','修改 JPEG 拍攝日期…','重複照片檢查'))
+            assert w.commands['批次重新命名'] not in organize_menu.actions()
+            toolbar=next(t for t in w.findChildren(QToolBar) if t.windowTitle()=='快速工具列')
+            for label in ('批次重新命名','批次改名與歸檔…'):
+                action=w.commands[label]
+                assert toolbar.actions().count(action)==1 and not action.icon().isNull()
+                assert toolbar.widgetForAction(action).defaultAction() is action
+            assert w.commands['批次重新命名'] is not w.commands['批次改名與歸檔…']
             context=w.make_context_menu()
             assert all(w.commands[label] in context.actions() for label in ('批次重新命名','全選','刪除'))
             context.deleteLater()
+            from workflow_gui_qa import verify_thumbnail_shortcuts
+            verify_thumbnail_shortcuts(w,app)
+            from search_gui_qa import verify_search
+            verify_search(w,app,d)
             from rename_gui_qa import verify_batch_rename
             verify_batch_rename(w,app,d,globals())
             assert w.timer.isActive(),"Rename QA must restore media scheduler"
@@ -1699,7 +2024,8 @@ def main():
             verify_modeless_viewer(w,app,d)
             from workflow_gui_qa import verify_external_editor
             verify_external_editor(w,app,d)
-            from workflow_gui_qa import verify_workflow, verify_native_capture
+            from workflow_gui_qa import verify_workflow, verify_native_capture, verify_archive_dialog
+            verify_archive_dialog(w,app,d)
             verify_workflow(w,app,d)
             if os.name=='nt':verify_native_capture(w,app,d,Path(os.environ.get('PM_QA_OUTPUT',d)))
             p=Path(d)/'preview.jpg';Image.new('RGB',(80,60),'red').save(p)

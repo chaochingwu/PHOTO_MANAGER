@@ -25,6 +25,13 @@ def _verify_batch_rename(w, app, directory, module):
     w.paths=sources
     w.folder=root
     w.ext_filter=None
+    w.filter_mode='all';w.sort_mode='name';w.search.clear()
+    from batch_rename_dialog import BatchRenameDialog
+    dialog=BatchRenameDialog(w,sources)
+    dialog.template.setText('Test_%N_*');dialog.start.setValue(7);dialog.digits.setValue(4)
+    assert dialog.table.rowCount()==50
+    assert dialog.table.item(0,1).text()=='Test_0007_original_000.jpg'
+    dialog.reject();dialog.deleteLater()
     pix=QPixmap(4,4)
     pix.fill(Qt.GlobalColor.blue)
     icon=QIcon(pix)
@@ -67,7 +74,7 @@ def _verify_batch_rename(w, app, directory, module):
             wait()
         assert all(p.exists() for p in sources), 'Preview cancel changed original names'
         start=time.monotonic()
-        with patch.object(w,'preview',return_value=True):
+        with patch.object(w,'preview',return_value=True), patch.object(w,'populate',side_effect=unexpected):
             w.apply_rename(sources,[f'renamed_{i:03d}' for i in range(300)])
             wait()
         elapsed=time.monotonic()-start

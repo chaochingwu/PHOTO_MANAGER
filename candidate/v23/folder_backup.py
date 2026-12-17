@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import stat
 import tempfile
+import time
 from dataclasses import dataclass, field
 
 
@@ -23,32 +24,64 @@ class BackupResult:
     directories: int = 0
     errors: list = field(default_factory=list)
     stopped: str = ''
+    scan_seconds: float = 0.0
+    transfer_seconds: float = 0.0
+    elapsed_seconds: float = 0.0
+    copied_bytes: int = 0
+    compared_bytes: int = 0
+
+
+def _inspect(path):
+    """One non-following metadata read per component, including the leaf.
+
+    No cache survives a call: parent/root/reparse validation remains fresh.
+    """
+    p = Path(path)
+    if not p.is_absolute():
+        p = p.absolute()
+    if any(x.casefold() == '.photo_manager_recovery' for x in p.parts):
+        raise ValueError(f'禁止備份軟體復原區：{p}')
+    leaf = None
+    current = str(p)
+    first = True
+    while True:
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            st = None
+        if st is not None and (stat.S_ISLNK(st.st_mode) or getattr(st, 'st_file_attributes', 0) & 0x400):
+            raise ValueError(f'不支援連結或重解析點：{current}')
+        if first:
+            leaf = st
+            first = False
+        parent = os.path.dirname(current)
+        if parent == current or not parent:
+            break
+        current = parent
+    return p, leaf
 
 
 def _checked(path):
-    p = Path(path).absolute()
-    for part in (p, *p.parents):
-        try:
-            st = part.lstat()
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(st.st_mode) or getattr(st, 'st_file_attributes', 0) & 0x400:
-            raise ValueError(f'不支援連結或重解析點：{part}')
-    if any(x.casefold() == '.photo_manager_recovery' for x in p.parts):
-        raise ValueError(f'禁止備份軟體復原區：{p}')
-    return p
+    return _inspect(path)[0]
 
 
 def _identity(p):
-    s = _checked(p).stat()
+    p, s = _inspect(p)
+    if s is None:
+        raise FileNotFoundError(p)
     return s.st_dev, s.st_ino
 
 
-def _snapshot(p):
-    s = _checked(p).stat()
+def _regular_snapshot(p, s):
+    if s is None:
+        raise FileNotFoundError(p)
     if not stat.S_ISREG(s.st_mode):
         raise ValueError(f'非一般檔案：{p}')
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns
+
+
+def _snapshot(p):
+    return _regular_snapshot(*_inspect(p))
 
 
 def _hash(path, check):
@@ -63,12 +96,13 @@ def _hash(path, check):
     return digest.digest()
 
 
-def backup(source, destination, *, cancel=None, progress=None, excluded=()):
+def backup(source, destination, *, cancel=None, progress=None, excluded=(), phase_progress=None):
     """Copy new content and retain all existing files. Changed same-name files
     receive a numbered sibling; repeats skip identical bytes. Never delete or
     overwrite either root. Cancellation is checked during every streaming copy.
     progress(done,total,path) is invoked on the worker thread.
     """
+    started = time.perf_counter()
     src, dst = (_checked(p).resolve(strict=True) for p in (source, destination))
     if not src.is_dir() or not dst.is_dir():
         raise ValueError('來源與目的資料夾必須存在')
@@ -94,6 +128,10 @@ def backup(source, destination, *, cancel=None, progress=None, excluded=()):
     def emit(n, total, path):
         if progress is not None:
             progress(n, total, path)
+
+    def phase(name, n, total, path):
+        if phase_progress is not None:
+            phase_progress(name, n, total, path)
 
     def error(p, exc):
         result.errors.append((str(p), str(exc)))
@@ -145,7 +183,10 @@ def backup(source, destination, *, cancel=None, progress=None, excluded=()):
             except (OSError, ValueError):
                 pass
 
+    scan_started = time.perf_counter()
+    transfer_started = None
     try:
+        phase("掃描來源", 0, 0, src)
         folders, files = [], []
         def walk_error(exc): raise BackupStopped(f'來源讀取失敗：{exc}')
         for base, dirs, names in os.walk(src, followlinks=False, onerror=walk_error):
@@ -158,32 +199,45 @@ def backup(source, destination, *, cancel=None, progress=None, excluded=()):
                     dirs.remove(name); error(p,exc); continue
                 folders.append(p)
             for name in names:
+                if cancel is not None and cancel.is_set():
+                    raise BackupStopped("已取消掃描，尚未發布新檔案")
                 p=Path(base)/name
                 try: _snapshot(p)
                 except (OSError,ValueError) as exc: error(p,exc); continue
                 files.append(p)
+                if len(files) % 256 == 0:
+                    phase("掃描來源", len(files), 0, p)
         files.sort(key=lambda p: str(p).casefold())
         reserved={p.relative_to(src).as_posix().casefold() for p in (*folders,*files)}
         result.total=len(files)
+        result.scan_seconds=time.perf_counter()-scan_started
+        transfer_started=time.perf_counter()
+        phase("建立目的資料夾", 0, len(folders), dst)
         for folder in folders:
             check(); target=dst/folder.relative_to(src)
             try:
                 _checked(target); target.mkdir(parents=True,exist_ok=True); result.directories+=1
             except (OSError,ValueError) as exc: error(folder,exc)
         for i,a in enumerate(files):
-            check(); emit(i,result.total,a)
+            check(); emit(i,result.total,a); phase("比對／備份", i, result.total, a)
             b=dst/a.relative_to(src)
             try:
                 snap=_snapshot(a); _checked(b); b.parent.mkdir(parents=True,exist_ok=True)
                 digest=None; candidate=b; n=0
-                while candidate.exists() or candidate.is_symlink():
-                    check(); _checked(candidate)
-                    if not candidate.is_file():
-                        raise ValueError(f'目的路徑不是一般檔案：{candidate}')
-                    before=_snapshot(candidate)
-                    if before[2]==snap[2] and not os.path.samefile(a,candidate):
-                        if digest is None: digest=_hash(a,check)
-                        if digest==_hash(candidate,check):
+                while True:
+                    check()
+                    _, current = _inspect(candidate)
+                    if current is None:
+                        publish(a,candidate,snap); result.copied+=1
+                        result.copied_bytes+=snap[2]
+                        if n: result.versioned+=1
+                        break
+                    before=_regular_snapshot(candidate,current)
+                    if before[2]==snap[2] and before[:2]!=snap[:2]:
+                        if digest is None:
+                            digest=_hash(a,check); result.compared_bytes+=snap[2]
+                        other=_hash(candidate,check); result.compared_bytes+=before[2]
+                        if digest==other:
                             if _snapshot(a)!=snap or _snapshot(candidate)!=before:
                                 raise OSError('比對期間檔案已變更')
                             result.identical+=1; break
@@ -191,13 +245,16 @@ def backup(source, destination, *, cancel=None, progress=None, excluded=()):
                     candidate=b.with_name(f'{b.stem} (備份 {n}){b.suffix}')
                     while candidate.relative_to(dst).as_posix().casefold() in reserved:
                         n+=1; candidate=b.with_name(f'{b.stem} (備份 {n}){b.suffix}')
-                else:
-                    publish(a,candidate,snap); result.copied+=1
-                    if n: result.versioned+=1
             except BackupStopped: raise
             except (OSError, ValueError) as exc:
                 check(); error(a,exc)
-            emit(i+1,result.total,a)
+            emit(i+1,result.total,a); phase("比對／備份", i+1, result.total, a)
     except BackupStopped as exc:
         result.stopped=str(exc);logging.warning('Backup stopped: %s',exc)
+    finally:
+        now=time.perf_counter()
+        if transfer_started is None: result.scan_seconds=now-scan_started
+        else: result.transfer_seconds=now-transfer_started
+        result.elapsed_seconds=now-started
+        logging.info("Backup summary: total=%d copied=%d identical=%d errors=%d stopped=%s scan=%.3fs transfer=%.3fs elapsed=%.3fs copied_bytes=%d compared_bytes=%d", result.total,result.copied,result.identical,len(result.errors),bool(result.stopped),result.scan_seconds,result.transfer_seconds,result.elapsed_seconds,result.copied_bytes,result.compared_bytes)
     return result

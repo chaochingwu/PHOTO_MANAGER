@@ -1,3 +1,4 @@
+import logging
 from organize import duplicate_groups, checked_file, file_identity, check_identity
 from takeout import reject_links
 from safe_file_engine import compute_sha256
@@ -25,7 +26,26 @@ def recycle_duplicates(plan, trash, *, cancel=None, progress=None):
             if cancel is not None and cancel.is_set():
                 errors.extend((row[0],'已取消，未處理') for row in plan[i:]);break
             check_identity(keep,keeper_id);check_identity(p,candidate_id)
+            # Bounded progress logging without photo paths. Native faults may
+            # bypass Python exceptions; distinguish recycle from UI completion.
+            if i==0 or i%100==0 or i==len(plan)-1:logging.info('Dedup native recycle: %d/%d',i+1,len(plan))
             trash(str(p)); moved.append(p)
         except Exception as e: errors.append((p,str(e)))
     if progress is not None:progress(len(moved)+len(errors),len(plan),None)
     return moved,errors
+
+
+def recycle_after_readers(plan, trash, wait_for_readers, *, cancel=None, progress=None):
+    """Run in operation worker; do not mutate while our decoders hold files."""
+    plan=tuple(plan)
+    logging.info('Dedup waiting for media readers: %d planned',len(plan))
+    if cancel is not None and cancel.is_set():
+        return [],[(p,'已取消，未處理') for p,_,_ in plan]
+    if not wait_for_readers(15000):
+        raise OSError('影像讀取尚未停止，未移除任何檔案；請稍後重試。')
+    if cancel is not None and cancel.is_set():
+        return [],[(p,'已取消，未處理') for p,_,_ in plan]
+    logging.info('Dedup media readers idle; recycle begin')
+    result=recycle_duplicates(plan,trash,cancel=cancel,progress=progress)
+    logging.info('Dedup recycle complete: %d recycled, %d retained',len(result[0]),len(result[1]))
+    return result

@@ -6,7 +6,8 @@ from takeout import reject_links
 from organize import RECOVERY, in_recovery, file_identity, check_identity
 
 
-def scan_files(root, recursive=False, *, cancel=None, progress=None, stat_cache=None):
+def scan_files(root, recursive=False, *, cancel=None, progress=None, stat_cache=None, skipped=None):
+    """Strict by default; a browse caller may supply a list for denied entries."""
     root = reject_links(root)
     if in_recovery(root):
         raise ValueError("禁止掃描復原區")
@@ -18,13 +19,35 @@ def scan_files(root, recursive=False, *, cancel=None, progress=None, stat_cache=
         if cancel is not None and cancel.is_set():
             raise ValueError("掃描已取消")
         base = pending.pop()
-        with os.scandir(base) as entries:
-            for entry in entries:
+        try:
+            entries = os.scandir(base)
+        except PermissionError:
+            if skipped is None or base == root:
+                raise
+            skipped.append(base)
+            continue
+        with entries:
+            while True:
                 if cancel is not None and cancel.is_set():
                     raise ValueError("掃描已取消")
+                try:
+                    entry = next(entries)
+                except StopIteration:
+                    break
+                except PermissionError:
+                    if skipped is None or base == root:
+                        raise
+                    skipped.append(base)
+                    break
                 if entry.name.casefold() == RECOVERY.casefold():
                     continue
-                st = entry.stat(follow_symlinks=False)
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except PermissionError:
+                    if skipped is None:
+                        raise
+                    skipped.append(Path(entry.path))
+                    continue
                 if stat.S_ISLNK(st.st_mode) or (
                     getattr(st, "st_file_attributes", 0) & 0x400
                 ):
