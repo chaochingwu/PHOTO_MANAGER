@@ -1720,7 +1720,11 @@ class Browser(QMainWindow):
                 if report['warnings']:message+='\\n'+ '\\n'.join(report['warnings'][:8])
                 QMessageBox.information(self,'復原結果',message)
                 self.open_folder(self.folder,False)
-            self.begin(lambda:self.duplicates.undo(logs[choices.index(name)]),done)
+            log=logs[choices.index(name)]
+            def execute_undo():
+                with CatalogDatabase(self.db.db_path) as worker_db:
+                    return self.duplicates.undo(log,db=worker_db)
+            self.begin(execute_undo,done)
     def import_iphone(self):
         if os.name!='nt':return self.error('iPhone USB 匯入僅支援 Windows')
         cancel=threading.Event();progress=[('偵測 iPhone',0,0,'')]

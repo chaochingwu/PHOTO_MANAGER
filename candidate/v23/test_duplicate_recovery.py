@@ -55,14 +55,17 @@ class DuplicateRecoveryTests(unittest.TestCase):
         self.assertEqual(keeper['tags'],['duplicate-tag','keeper-tag'])
         # Keep the duplicate's original metadata row so Undo restores it intact.
         duplicate=self.db.get_photo(self.duplicate)
-        self.assertEqual(duplicate['tags'],['duplicate-tag'])
+        self.assertIsNone(duplicate)
+        recovery_row=self.db.get_photo(self.recovery_path(log))
+        self.assertEqual(recovery_row['tags'],['duplicate-tag'])
         self.assertIn(log,self.recovery.recent())
         report=reconcile_duplicate_metadata(self.db,self.recovery.logs)
         self.assertGreaterEqual(report['already_applied'],1)
         self.assertFalse(report['warnings'])
-        self.assertEqual(self.recovery.undo(log),1)
+        self.assertEqual(self.recovery.undo(log,db=self.db),1)
         self.assertEqual(self.duplicate.read_bytes(),self.keeper.read_bytes())
         self.assertEqual(self.db.get_photo(self.duplicate)['tags'],['duplicate-tag'])
+        self.assertIsNone(self.db.get_photo(self.recovery_path(log)))
 
     def test_crash_after_move_before_moved_event_reconciles_metadata(self):
         original=self.recovery._append
@@ -80,6 +83,8 @@ class DuplicateRecoveryTests(unittest.TestCase):
         report=reconcile_duplicate_metadata(self.db,self.recovery.logs)
         self.assertEqual(report['merged'],1)
         self.assertEqual(self.db.get_photo(self.keeper)['tags'],['duplicate-tag','keeper-tag'])
+        self.assertIsNone(self.db.get_photo(self.duplicate))
+        self.assertIsNotNone(self.db.get_photo(self.recovery_path(log)))
 
     def test_keeper_stale_hash_is_archived_before_rebuild(self):
         self.db.conn.execute("UPDATE photos SET sha256=? WHERE file_path=?;",('0'*64,str(self.keeper.resolve())))
@@ -106,9 +111,9 @@ class DuplicateRecoveryTests(unittest.TestCase):
             raise OSError('simulated interruption after publish')
         with patch('organize.native_move',side_effect=publish_then_raise):
             with self.assertRaisesRegex(OSError,'after publish'):
-                self.recovery.undo(log)
+                self.recovery.undo(log,db=self.db)
         self.assertTrue(self.duplicate.exists())
-        self.assertEqual(self.recovery.undo(log),1)
+        self.assertEqual(self.recovery.undo(log,db=self.db),1)
         self.assertTrue(self.duplicate.exists())
 
     def test_live_photo_pair_cannot_be_removed_as_single_file(self):
