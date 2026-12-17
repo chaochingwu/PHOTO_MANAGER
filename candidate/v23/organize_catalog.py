@@ -11,8 +11,24 @@ from takeout import reject_links
 
 
 def _migration_id(log: Path, direction: str, old: Path, new: Path) -> str:
-    raw = "\\0".join((log.name, direction, str(old), str(new)))
+    raw = "\\0".join((str(log.parent.resolve()), log.name, direction, str(old), str(new)))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _is_reverse(record, events) -> bool:
+    names={e.get("event") for e in events}
+    if names.intersection({"UNDO_RESTORED","UNDONE"}):
+        return True
+    if "UNDO_PREPARED" not in names:
+        return False
+    src=Path(record["source"]);dst=Path(record["dest"])
+    if record.get("mode")=="native":
+        return src.exists() and not dst.exists()
+    park=next((e for e in reversed(events) if e.get("event")=="UNDO_PARK"),None)
+    if park and src.exists() and not dst.exists():
+        value=park.get("parked")
+        return bool(value and Path(value).is_file())
+    return False
 
 
 def _read_log(log: Path):
@@ -158,11 +174,12 @@ def reconcile_organize_catalog(db, logs_dir: Path | str) -> dict:
                 if not record.get("source") or not record.get("dest"):
                     raise ValueError("organize PREPARED record 缺少來源或目的")
                 rows = events.get(source, [])
-                reverse = any(e.get("event") in ("UNDO_PREPARED", "UNDO_RESTORED", "UNDONE") for e in rows)
+                reverse = _is_reverse(record,rows)
                 direction = "reverse" if reverse else "forward"
                 old = Path(record["dest"] if reverse else record["source"])
                 new = Path(record["source"] if reverse else record["dest"])
-                key = _migration_id(log, direction, old, new)
+                explicit_id=record.get("migration_id")
+                key=(str(explicit_id)+(":reverse" if reverse else "")) if explicit_id else _migration_id(log,direction,old,new)
                 # Check the durable SQLite ledger before filesystem stat/SHA.
                 if db.has_path_migration(key):
                     report["already_applied"] += 1

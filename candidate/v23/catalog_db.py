@@ -352,6 +352,70 @@ class CatalogDatabase:
         ).fetchone()
         return row["outcome"] if row else None
 
+    def _relocate_photo_in_tx(
+        self,
+        conn,
+        old_norm: str,
+        new_norm: str,
+        migration_id: str,
+        expected_sha256: Optional[str] = None,
+    ) -> bool:
+        applied = conn.execute(
+            "SELECT outcome FROM catalog_path_migrations WHERE migration_id=?;",
+            (migration_id,),
+        ).fetchone()
+        if applied:
+            return applied["outcome"] != "NO_SOURCE"
+        source = conn.execute(
+            "SELECT photo_id,sha256,favorite,rating FROM photos WHERE file_path=?;",
+            (old_norm,),
+        ).fetchone()
+        if not source:
+            conn.execute(
+                "INSERT INTO catalog_path_migrations(migration_id,old_path,new_path,outcome) VALUES (?,?,?,'NO_SOURCE');",
+                (migration_id, old_norm, new_norm),
+            )
+            return False
+        source_id = int(source["photo_id"])
+        effective_sha = expected_sha256 or source["sha256"]
+        destination = conn.execute(
+            "SELECT photo_id,sha256,favorite,rating FROM photos WHERE file_path=?;",
+            (new_norm,),
+        ).fetchone()
+        outcome = "MOVED"
+        if destination and int(destination["photo_id"]) != source_id:
+            destination_id = int(destination["photo_id"])
+            tag_rows = conn.execute(
+                "SELECT t.name FROM photo_tags pt JOIN tags t ON t.tag_id=pt.tag_id WHERE pt.photo_id=? ORDER BY t.name;",
+                (destination_id,),
+            ).fetchall()
+            destination_tags = [r["name"] for r in tag_rows]
+            conn.execute(
+                """INSERT OR IGNORE INTO catalog_path_conflicts
+                   (migration_id,file_path,photo_id,sha256,favorite,rating,tags_json)
+                   VALUES (?,?,?,?,?,?,?);""",
+                (migration_id,new_norm,destination_id,destination["sha256"],int(destination["favorite"]),int(destination["rating"]),json.dumps(destination_tags,ensure_ascii=False)),
+            )
+            if effective_sha and destination["sha256"] and effective_sha == destination["sha256"]:
+                conn.execute(
+                    "UPDATE photos SET favorite=MAX(favorite,?),rating=MAX(rating,?) WHERE photo_id=?;",
+                    (int(destination["favorite"]),int(destination["rating"]),source_id),
+                )
+                self._attach_tags_in_tx(source_id,destination_tags)
+                outcome = "MERGED_DEST_METADATA"
+            else:
+                outcome = "ARCHIVED_DEST_CONFLICT"
+            conn.execute("DELETE FROM photos WHERE photo_id=?;",(destination_id,))
+        conn.execute(
+            "UPDATE photos SET file_path=?,sha256=COALESCE(?,sha256),updated_at=julianday('now') WHERE photo_id=?;",
+            (new_norm,effective_sha,source_id),
+        )
+        conn.execute(
+            "INSERT INTO catalog_path_migrations(migration_id,old_path,new_path,outcome) VALUES (?,?,?,?);",
+            (migration_id,old_norm,new_norm,outcome),
+        )
+        return True
+
     def relocate_photo(
         self,
         old_path: Path | str,
@@ -360,12 +424,7 @@ class CatalogDatabase:
         migration_id: Optional[str] = None,
         expected_sha256: Optional[str] = None,
     ) -> bool:
-        """Atomically move catalog metadata with an idempotent journal key.
-
-        A stale destination index is archived before removal. Its metadata is
-        merged only when its recorded SHA proves it describes the same bytes.
-        No tags/favorites/ratings are silently discarded.
-        """
+        """Atomically relocate one photo's catalog row and retain its metadata."""
         old_norm = self._norm_path(old_path)
         new_norm = self._norm_path(new_path)
         if old_norm == new_norm:
@@ -377,74 +436,8 @@ class CatalogDatabase:
             expected_sha256 = str(expected_sha256).lower()
             if len(expected_sha256) != 64 or any(c not in "0123456789abcdef" for c in expected_sha256):
                 raise CatalogError("Metadata 遷移 SHA256 無效")
-
-        with self.transaction():
-            applied = self.conn.execute(
-                "SELECT outcome FROM catalog_path_migrations WHERE migration_id = ?;",
-                (migration_id,),
-            ).fetchone()
-            if applied:
-                return applied["outcome"] != "NO_SOURCE"
-
-            source = self.conn.execute(
-                "SELECT photo_id, sha256, favorite, rating FROM photos WHERE file_path = ?;",
-                (old_norm,),
-            ).fetchone()
-            if not source:
-                self.conn.execute(
-                    "INSERT INTO catalog_path_migrations(migration_id,old_path,new_path,outcome) VALUES (?,?,?,'NO_SOURCE');",
-                    (migration_id, old_norm, new_norm),
-                )
-                return False
-
-            source_id = int(source["photo_id"])
-            effective_sha = expected_sha256 or source["sha256"]
-            destination = self.conn.execute(
-                "SELECT photo_id, sha256, favorite, rating FROM photos WHERE file_path = ?;",
-                (new_norm,),
-            ).fetchone()
-            outcome = "MOVED"
-
-            if destination and int(destination["photo_id"]) != source_id:
-                destination_id = int(destination["photo_id"])
-                tag_rows = self.conn.execute(
-                    "SELECT t.name FROM photo_tags pt JOIN tags t ON t.tag_id=pt.tag_id WHERE pt.photo_id=? ORDER BY t.name;",
-                    (destination_id,),
-                ).fetchall()
-                destination_tags = [r["name"] for r in tag_rows]
-                self.conn.execute(
-                    """INSERT OR IGNORE INTO catalog_path_conflicts
-                       (migration_id,file_path,photo_id,sha256,favorite,rating,tags_json)
-                       VALUES (?,?,?,?,?,?,?);""",
-                    (
-                        migration_id, new_norm, destination_id, destination["sha256"],
-                        int(destination["favorite"]), int(destination["rating"]),
-                        json.dumps(destination_tags, ensure_ascii=False),
-                    ),
-                )
-                # Merge only when both records prove the same media bytes.
-                if effective_sha and destination["sha256"] and effective_sha == destination["sha256"]:
-                    self.conn.execute(
-                        "UPDATE photos SET favorite=MAX(favorite,?), rating=MAX(rating,?) WHERE photo_id=?;",
-                        (int(destination["favorite"]), int(destination["rating"]), source_id),
-                    )
-                    self._attach_tags_in_tx(source_id, destination_tags)
-                    outcome = "MERGED_DEST_METADATA"
-                else:
-                    outcome = "ARCHIVED_DEST_CONFLICT"
-                self.conn.execute("DELETE FROM photos WHERE photo_id=?;", (destination_id,))
-
-            self.conn.execute(
-                """UPDATE photos
-                   SET file_path=?, sha256=COALESCE(?,sha256), updated_at=julianday('now')
-                   WHERE photo_id=?;""",
-                (new_norm, effective_sha, source_id),
-            )
-            self.conn.execute(
-                "INSERT INTO catalog_path_migrations(migration_id,old_path,new_path,outcome) VALUES (?,?,?,?);",
-                (migration_id, old_norm, new_norm, outcome),
-            )
-        return True
+        with self.transaction() as conn:
+            return self._relocate_photo_in_tx(conn,old_norm,new_norm,migration_id,expected_sha256)
 
     def get_photo(self, file_path: Path | str) -> Optional[Dict[str, Any]]:
         norm_p = self._norm_path(file_path)
