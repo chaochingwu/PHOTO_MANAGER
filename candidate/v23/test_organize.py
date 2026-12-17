@@ -141,3 +141,60 @@ class OrganizeTests(unittest.TestCase):
         with self.assertRaises(SafetyError):select_organize_formats([x,y],{'.heic'})
         self.assertEqual(select_organize_formats([x,y,self.p],{'.heic','.mov'}),[x,y])
         self.assertEqual(select_organize_formats([x,y,self.p],{'.jpg'}),[self.p])
+
+    def test_undo_resumes_when_parking_fails(self):
+        from unittest.mock import patch
+        log,rows=self.m.execute(self.plan(self.b))
+        dst=Path(rows[0]['dest']);rec=Path(rows[0]['recovery'])
+        with patch('organize.native_move',side_effect=OSError('locked destination')):
+            with self.assertRaisesRegex(OSError,'locked destination'):
+                self.m.undo(log)
+        self.assertEqual(self.p.read_bytes(),b'photo')
+        self.assertEqual(dst.read_bytes(),b'photo')
+        self.assertEqual(rec.read_bytes(),b'photo')
+        self.assertEqual(len(self.m.undo(log)),1)
+        self.assertFalse(dst.exists())
+        self.assertEqual(self.m.undo(log),[])
+        self.assertEqual(self.p.read_bytes(),b'photo')
+
+    def test_undo_resumes_after_park_before_journal_completion(self):
+        from unittest.mock import patch
+        import json
+        log,rows=self.m.execute(self.plan(self.b))
+        dst=Path(rows[0]['dest']);original=self.m._append
+        def fail_end(path,row):
+            if row['event']=='UNDONE':raise OSError('journal interrupted')
+            original(path,row)
+        with patch.object(self.m,'_append',side_effect=fail_end):
+            with self.assertRaises(OSError):self.m.undo(log)
+        parked=Path(next(r['parked'] for r in map(json.loads,log.read_text().splitlines()) if r['event']=='UNDO_PARK'))
+        self.assertFalse(dst.exists())
+        self.assertEqual(parked.read_bytes(),b'photo')
+        self.assertEqual(len(self.m.undo(log)),1)
+        self.assertEqual(self.m.undo(log),[])
+        self.assertEqual(self.p.read_bytes(),b'photo')
+
+    def test_undo_resume_rejects_replaced_original_even_same_content(self):
+        from unittest.mock import patch
+        log,rows=self.m.execute(self.plan(self.b))
+        dst=Path(rows[0]['dest'])
+        with patch('organize.native_move',side_effect=OSError('locked')):
+            with self.assertRaises(OSError):self.m.undo(log)
+        replacement=self.a/'replacement.jpg';replacement.write_bytes(b'photo')
+        replacement.replace(self.p)
+        with self.assertRaises(SafetyError):self.m.undo(log)
+        self.assertEqual(dst.read_bytes(),b'photo')
+        self.assertEqual(self.p.read_bytes(),b'photo')
+
+    def test_undo_native_resumes_after_completion_journal_failure(self):
+        from unittest.mock import patch
+        plan=self.native_plan();log,rows=self.m.execute(plan);original=self.m._append
+        def fail_end(path,row):
+            if row['event']=='UNDONE':raise OSError('journal interrupted')
+            original(path,row)
+        with patch.object(self.m,'_append',side_effect=fail_end):
+            with self.assertRaises(OSError):self.m.undo(log)
+        self.assertTrue(self.p.exists())
+        self.assertFalse(plan[0].dest.exists())
+        self.assertEqual(len(self.m.undo(log)),1)
+        self.assertEqual(self.m.undo(log),[])

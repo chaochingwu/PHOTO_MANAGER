@@ -211,6 +211,9 @@ class RecoverableOrganizer:
         # A damaged/truncated journal fails closed; never infer missing paths.
         # PREPARED records also recover operations interrupted after rename.
         done={r['source'] for r in records if r.get('event')=='UNDONE'}; results=[]
+        undo_started={r['source'] for r in records if r.get('event')=='UNDO_PREPARED'}
+        restored={r['source']:r for r in records if r.get('event')=='UNDO_RESTORED'}
+        park_intents={r['source']:r for r in records if r.get('event')=='UNDO_PARK'}
         for r in reversed([r for r in records if r.get('event')=='PREPARED']):
             if r['source'] in done: continue
             if r.get('mode')=='native':
@@ -219,6 +222,8 @@ class RecoverableOrganizer:
                 reject_links(src); reject_links(dst)
                 if src.exists() and not dst.exists():
                     check_identity(src,identity)
+                    if r['source'] in undo_started:
+                        self._append(log,dict(r,event='UNDONE')); results.append(r)
                     continue
                 if src.exists() or not dst.exists(): raise SafetyError('原位置已有檔案或目的檔不存在，保留所有資料')
                 check_identity(dst,identity)
@@ -227,18 +232,50 @@ class RecoverableOrganizer:
                 self._append(log,dict(r,event='UNDONE')); results.append(r)
                 continue
             src,dst,rec=map(Path,(r['source'],r['dest'],r['recovery'])); digest=r['sha256']
-            if not rec.exists(): continue
-            if src.exists() or src.is_symlink(): raise SafetyError(f'原位置已有檔案，保留所有資料：{src}')
             if not in_recovery(rec) or in_recovery(src) or in_recovery(dst): raise SafetyError("復原紀錄路徑不正確")
-            checked_file(rec,digest); checked_file(dst,digest); reject_links(src)
-            # Restore original by verified no-clobber copy. Keep recovery file.
-            self._append(log,dict(r,event='UNDO_PREPARED'))
-            self.engine.safe_copy_or_overwrite(rec,src,allow_overwrite=False,expected_source_sha256=digest)
-            checked_file(src,digest); checked_file(dst,digest)
-            # Park the organized copy rather than deleting it. If interrupted,
-            # both versions remain, and logs identify every location.
-            parked=self._recovery_path(dst,uuid.uuid4().hex)
-            self._append(log,dict(r,event='UNDO_PARK',parked=str(parked)))
-            os.rename(dst,parked); checked_file(parked,digest)
+            reject_links(src); reject_links(dst); reject_links(rec)
+            state=restored.get(r['source'])
+            park=park_intents.get(r['source'])
+            if not rec.exists():
+                if state or park:raise SafetyError('復原原檔不存在，保留現有資料')
+                continue
+            checked_file(rec,digest)
+            if state is None:
+                # Only a durably recorded identity authorizes continuation.
+                # Never adopt an existing file solely because its hash matches.
+                if park or src.exists() or src.is_symlink():
+                    raise SafetyError(f'原位置已有檔案或舊復原紀錄未確認，保留所有資料：{src}')
+                checked_file(dst,digest)
+                dst_identity=file_identity(dst)
+                self._append(log,dict(r,event='UNDO_PREPARED'))
+                self.engine.safe_copy_or_overwrite(rec,src,allow_overwrite=False,expected_source_sha256=digest)
+                checked_file(src,digest); checked_file(dst,digest)
+                check_identity(dst,dst_identity)
+                state=dict(r,event='UNDO_RESTORED',restored_identity=file_identity(src),dest_identity=dst_identity)
+                self._append(log,state)
+            if any(state.get(k)!=r[k] for k in ('source','dest','recovery','sha256')):
+                raise SafetyError('復原紀錄不一致，保留資料')
+            checked_file(src,digest); check_identity(src,state['restored_identity'])
+            dst_identity=state['dest_identity']
+            if park is None:
+                checked_file(dst,digest); check_identity(dst,dst_identity)
+                parked=self._recovery_path(dst,uuid.uuid4().hex)
+                park=dict(r,event='UNDO_PARK',parked=str(parked))
+                self._append(log,park)
+            else:
+                if any(park.get(k)!=r[k] for k in ('source','dest','recovery','sha256')):
+                    raise SafetyError('停放紀錄不一致，保留資料')
+                parked=reject_links(Path(park['parked']))
+                if parked.name!=dst.name or parked.parent.parent!=dst.parent/RECOVERY:
+                    raise SafetyError('停放路徑不正確，保留資料')
+            if parked.exists():
+                if dst.exists() or dst.is_symlink():raise SafetyError('停放及目的檔同時存在，保留資料')
+                checked_file(parked,digest);check_identity(parked,dst_identity)
+            else:
+                checked_file(dst,digest);check_identity(dst,dst_identity)
+                checked_file(src,digest);check_identity(src,state['restored_identity'])
+                # No-clobber same-volume move into the recorded private path.
+                native_move(dst,parked,dst_identity)
+                checked_file(parked,digest)
             self._append(log,dict(r,event='UNDONE',parked=str(parked))); results.append(r)
         return results
