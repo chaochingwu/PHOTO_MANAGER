@@ -423,8 +423,27 @@ def verify_details_view(w,app,d):
     sizes=[Path(w.detail_proxy.index(i,0).data(Qt.ItemDataRole.UserRole)).stat().st_size for i in range(3)]
     assert sizes==sorted(sizes,reverse=True)
     assert set(w.selected())==chosen
-    w.detail_table.selectRow(0);QTest.qWait(20)
-    assert w.selected()==[Path(w.detail_proxy.index(0,0).data(Qt.ItemDataRole.UserRole))]
+    # Exercise actual mouse selection in ExtendedSelection mode, not selectRow(),
+    # whose programmatic selection flags can depend on the current index.
+    table=w.detail_table
+    def click_row(row,modifiers=Qt.KeyboardModifier.NoModifier):
+        index=w.detail_proxy.index(row,0)
+        assert index.isValid()
+        table.scrollTo(index);app.processEvents()
+        rect=table.visualRect(index)
+        assert rect.isValid() and table.viewport().rect().contains(rect.center()), ('row not visible',row,rect)
+        QTest.mouseClick(table.viewport(),Qt.MouseButton.LeftButton,modifiers,rect.center())
+        QTest.qWait(20)
+        return Path(index.data(Qt.ItemDataRole.UserRole))
+    def assert_selection(expected):
+        detail=set(w.selected())
+        gallery={Path(item.data(Qt.ItemDataRole.UserRole)) for item in w.gallery.selectedItems()}
+        assert detail==expected and gallery==expected, ('detail/gallery selection mismatch',expected,detail,gallery)
+    # Pick a different row first; then prove additive Ctrl-click and replacement.
+    other=next(i for i in range(3) if Path(w.detail_proxy.index(i,0).data(Qt.ItemDataRole.UserRole)) not in chosen)
+    first=click_row(other);assert_selection({first})
+    second=click_row((other+1)%3,Qt.KeyboardModifier.ControlModifier);assert_selection({first,second})
+    top=click_row(0);assert_selection({top})
     w.commands['全選'].trigger();assert len(w.detail_table.selectionModel().selectedRows(0))==3
     w.commands['取消選取'].trigger();assert not w.selected() and not w.detail_table.selectionModel().selectedRows(0)
     w.detail_table.sortByColumn(3,Qt.SortOrder.AscendingOrder)
@@ -432,7 +451,7 @@ def verify_details_view(w,app,d):
     assert w.detail_model.metadata[str(a)]['width']==30
     assert w.detail_model.metadata[str(a)]['capture_date'].startswith('2024')
     assert w.detail_model.index(w.detail_model.rows[str(c)],3).data()=='未知'
-    w.detail_table.selectRow(0);chosen=set(w.selected());w.commands['縮圖模式'].trigger()
+    top=click_row(0);assert_selection({top});chosen=set(w.selected());w.commands['縮圖模式'].trigger()
     assert not w.details_active() and set(w.selected())==chosen and w.generation==generation
     print('RC2 GUI details: cached stats, metadata, sorting, selection, menu and no folder rescan PASS',flush=True)
 
