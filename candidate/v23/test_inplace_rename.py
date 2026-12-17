@@ -72,6 +72,19 @@ class BatchAtScale(unittest.TestCase):
                 self.assertEqual((a.read_bytes(),b.read_bytes(),late.read_bytes()),(b'a',b'b',b'external'))
                 self.assertFalse(c.exists())
                 self.assertTrue(db.get_photo(a)['favorite'])
+class JournaledRenameRecovery(unittest.TestCase):
+    def setUp(self):
+        self.t=tempfile.TemporaryDirectory()
+        self.p=Path(self.t.name)
+        self.db=CatalogDatabase(self.p/'db.sqlite')
+        self.a=self.p/'a.jpg'
+        self.a.write_bytes(b'original')
+        self.db.batch_update([self.a],favorite=True,rating=4,add_tags=['tag'])
+
+    def tearDown(self):
+        self.db.close()
+        self.t.cleanup()
+
     def test_crash_after_rename_before_catalog_update_is_reconciled(self):
         target=self.p/'b.jpg'
         def move_then_raise(src,dst):
