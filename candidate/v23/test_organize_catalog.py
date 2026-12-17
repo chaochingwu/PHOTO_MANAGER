@@ -156,3 +156,42 @@ class OrganizeCatalogTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+    def test_native_undo_crash_after_move_before_undone_record(self):
+        old = self.source / "old.jpg"
+        self.add_photo(old)
+        log, rows = self.organizer.execute(self.make_plan(old, native=True))
+        new = Path(rows[0]["dest"])
+        reconcile_organize_catalog(self.db, self.organizer.logs)
+        original = self.organizer._append
+        def fail_undo_end(path, record):
+            if record.get("event") == "UNDONE":
+                raise OSError("undo journal interrupted")
+            original(path, record)
+        with patch.object(self.organizer, "_append", side_effect=fail_undo_end):
+            with self.assertRaisesRegex(OSError, "undo journal interrupted"):
+                self.organizer.undo(log)
+        report = reconcile_organize_catalog(self.db, self.organizer.logs)
+        self.assertEqual(report["migrated"], 1)
+        self.assertIsNone(self.db.get_photo(new))
+        self.assert_metadata(old)
+
+    def test_same_asset_destination_metadata_is_merged_and_archived(self):
+        old = self.source / "old.jpg"
+        new = self.dest / "renamed.jpg"
+        self.add_photo(old, b"same-bytes", ("source-tag",))
+        digest = self.db.get_photo(old)["sha256"]
+        self.db.register_photo(new, sha256=digest)
+        self.db.set_favorite(new, True)
+        self.db.set_rating(new, 5)
+        self.db.add_tags(new, ["destination-tag"])
+        self.organizer.execute(self.make_plan(old, native=True))
+        report = reconcile_organize_catalog(self.db, self.organizer.logs)
+        self.assertEqual(report["migrated"], 1)
+        merged = self.db.get_photo(new)
+        self.assertEqual(merged["tags"], ["destination-tag", "source-tag"])
+        self.assertEqual(merged["rating"], 5)
+        archived = self.db.conn.execute(
+            "SELECT tags_json FROM catalog_path_conflicts WHERE file_path=?",
+            (str(new.resolve()),),
+        ).fetchone()
+        self.assertEqual(json.loads(archived["tags_json"]), ["destination-tag"])

@@ -1631,7 +1631,7 @@ class Browser(QMainWindow):
                 report=reconcile_after()
                 status='已停止' if cancel.is_set() else '完成'
                 message=f'已整理 {len(rows)}/{len(plan)} 筆。Metadata 遷移 {report["migrated"]} 筆；可從復原整理還原原路徑。'
-                if report['warnings']:message+='\\n部分 Metadata 尚待核對，原始紀錄已保留。'
+                if report['warnings']:message+=chr(10)+'部分 Metadata 尚待核對，原始紀錄已保留。'
                 QMessageBox.information(self,status,message);self.open_folder(dst)
             self._rename_work(lambda:self.organizer.execute(plan,cancel=cancel,progress=report,preflight_progress=preflight),finished,'照片重整中…',control=(cancel,progress),failed=reconcile_after)
         self._rename_work(lambda:preview_organize(paths,dst,namer,in_place=in_place,number_conflicts=True,native=True,cancel=cancel,progress=report_plan),planned,'整理規劃中…',control=(cancel,progress))
@@ -1980,7 +1980,7 @@ def main():
                         QMessageBox.warning(None,'回收狀態未確認','原資料夾不存在；索引已保留於封存。請檢查 Windows 回收筒及原磁碟。'+chr(10)+record['source'])
             organize_report=reconcile_organize_metadata(db,STATE/'operations'/'organize_history')
             if organize_report['warnings']:
-                QMessageBox.warning(None,'照片 Metadata 復原待核對','部分整理紀錄無法安全自動對帳；所有原始檔與資料庫紀錄均保留。請勿清空復原區。'+chr(10)+chr(10)+'\\n'.join(organize_report['warnings'][:8]))
+                QMessageBox.warning(None,'照片 Metadata 復原待核對','部分整理紀錄無法安全自動對帳；所有原始檔與資料庫紀錄均保留。請勿清空復原區。'+chr(10)+chr(10)+chr(10).join(organize_report['warnings'][:8]))
     except Exception as exc:
         QMessageBox.critical(None,'安全復原停止',str(exc))
         return 1

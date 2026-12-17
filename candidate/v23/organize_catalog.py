@@ -5,7 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 
-from organize import checked_file, check_identity, file_identity, in_recovery
+from organize import checked_file, check_identity, in_recovery
+from safe_file_engine import SafetyError
 from takeout import reject_links
 
 
@@ -33,7 +34,7 @@ def _same_identity(path: Path, expected) -> bool:
     try:
         check_identity(path, expected)
         return True
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, SafetyError):
         return False
 
 
@@ -103,7 +104,7 @@ def _reverse_candidate(record, events):
 
     # Legacy journals did not persist restored_identity. Only a completed
     # UNDONE/park operation with both files hash-verified can be reconciled.
-    if undone and undo_park and src.exists() and not dst.exists():
+    if (undone or undo_park) and src.exists() and not dst.exists():
         parked_value = undone.get("parked") or undo_park.get("parked")
         if not parked_value:
             return None
@@ -143,7 +144,7 @@ def reconcile_organize_catalog(db, logs_dir: Path | str) -> dict:
                     events.setdefault(source, []).append(item)
             for source, record in prepared.items():
                 rows = events.get(source, [])
-                reverse = any(e.get("event") in ("UNDO_RESTORED", "UNDONE") for e in rows)
+                reverse = any(e.get("event") in ("UNDO_PREPARED", "UNDO_RESTORED", "UNDONE") for e in rows)
                 candidate = _reverse_candidate(record, rows) if reverse else _forward_candidate(record, rows)
                 if candidate is None:
                     continue
