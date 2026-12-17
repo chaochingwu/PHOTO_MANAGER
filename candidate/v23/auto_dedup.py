@@ -1,12 +1,22 @@
 import logging
+from pathlib import Path
 from organize import duplicate_groups, checked_file, file_identity, check_identity
-from takeout import reject_links
+from takeout import MEDIA, reject_links
 from safe_file_engine import compute_sha256
+
+def media_scope(visible, selected=()):
+    """Only current visible media; a nonempty selection never falls back to all."""
+    visible = tuple(dict.fromkeys(Path(p) for p in visible))
+    selected = tuple(Path(p) for p in selected)
+    allowed = set(visible)
+    candidates = selected if selected else visible
+    return tuple(dict.fromkeys(p for p in candidates
+                               if p in allowed and p.suffix.lower() in MEDIA))
 
 def plan_duplicates(paths, preferred, *, cancel=None, progress=None):
     preferred=reject_links(preferred).resolve(strict=True)
     result=[]
-    for group in duplicate_groups(paths,cancel=cancel,progress=progress):
+    for group in duplicate_groups((Path(p) for p in paths if Path(p).suffix.lower() in MEDIA),cancel=cancel,progress=progress):
         ordered=sorted({reject_links(p).resolve(strict=True) for p in group},key=lambda p:(not p.is_relative_to(preferred),str(p).casefold(),str(p)))
         keep=ordered[0]; digest=compute_sha256(keep,cancel=cancel)
         result.extend((p,keep,digest) for p in ordered[1:])
@@ -21,6 +31,8 @@ def recycle_duplicates(plan, trash, *, cancel=None, progress=None):
             errors.extend((row[0],'已取消，未處理') for row in plan[i:]);break
         try:
             if p==keep: raise ValueError('保留檔不可回收')
+            if Path(p).suffix.lower() not in MEDIA or Path(keep).suffix.lower() not in MEDIA:
+                raise ValueError('去重僅允許支援的照片及影片')
             keeper_id=file_identity(keep); candidate_id=file_identity(p)
             checked_file(keep,digest); checked_file(p,digest)
             if cancel is not None and cancel.is_set():

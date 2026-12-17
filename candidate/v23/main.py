@@ -1642,15 +1642,23 @@ class Browser(QMainWindow):
         if ok and QMessageBox.question(self,'復原確認','還原原路徑？已變更或有衝突的檔案會保留並停止。')==QMessageBox.StandardButton.Yes:
             self.begin(lambda:self.organizer.undo(logs[choices.index(chosen)]),lambda rows:(QMessageBox.information(self,'復原結果',f'已復原 {len(rows)} 筆。'),self.open_folder(self.folder,False)))
     def find_duplicates(self):
-        from auto_dedup import plan_duplicates,recycle_after_readers
+        from auto_dedup import media_scope,plan_duplicates,recycle_after_readers
         if self.busy:return
         if os.name!='nt':return self.error('僅支援 Windows 資源回收筒')
         from recycle_backend import recycle_only
-        paths=self.selected() or list(self.paths)
+        visible=([Path(self.detail_proxy.index(i,0).data(Qt.ItemDataRole.UserRole)) for i in range(self.detail_proxy.rowCount())] if self.details_active() else [Path(self.gallery.item(i).data(Qt.ItemDataRole.UserRole)) for i in range(self.gallery.count()) if not self.gallery.item(i).isHidden()])
+        paths=media_scope(visible,self.selected())
+        if not paths:return self.error('目前範圍沒有可比對的照片或影片')
         def ready(plan):
-            if not plan:return QMessageBox.information(self,'重複照片','沒有完全相同的照片')
-            if QMessageBox.question(self,'自動清理重複檔案',f'將 {len(plan)} 個完全相同的重複檔案移至資源回收筒，每組保留一份。確定？',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
-            self._execute_duplicate_plan(plan,recycle_only,recycle_after_readers)
+            if not plan:return QMessageBox.information(self,'重複照片','沒有完全相同的照片或影片')
+            # Every proposed recycle path must be reviewable in the existing
+            # bounded preview. Never approve unseen rows beyond its limit.
+            batch=plan[:1000]
+            notice=f'本次僅回收下列 {len(batch):,} 個媒體檔，每組保留指定檔案。'
+            if len(plan)>len(batch):notice+=f'其餘 {len(plan)-len(batch):,} 個本次不處理；可重新檢查。'
+            if not self.preview(['將回收的檔案','保留的檔案'],[(p,keep) for p,keep,_ in batch],'重複媒體回收預覽',notice):return
+            if QMessageBox.question(self,'自動清理重複檔案',f'確定將預覽中 {len(batch)} 個重複媒體檔移至資源回收筒？',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+            self._execute_duplicate_plan(batch,recycle_only,recycle_after_readers)
         cancel=threading.Event();progress=[(0,0,None)]
         def report(n,total,path):progress[0]=(n,total,path)
         self._rename_work(lambda:plan_duplicates(paths,self.folder,cancel=cancel,progress=report),lambda plan:ready(plan) if not cancel.is_set() else None,'正在比對重複檔案…',control=(cancel,progress))

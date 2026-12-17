@@ -36,3 +36,36 @@ class TestAutoDedup(unittest.TestCase):
             with patch('auto_dedup.checked_file',side_effect=changed):
                 moved,errors=recycle_duplicates(plan,lambda p:self.fail('must not recycle replacement'))
             self.assertEqual(moved,[]);self.assertEqual(len(errors),1);self.assertEqual(b.read_bytes(),b'new')
+
+    def test_media_scope_respects_visible_filter_and_selection(self):
+        from auto_dedup import media_scope
+        a,b,hidden,doc,sidecar=map(Path,('a.JPG','b.jpg','hidden.jpg','memo.docx','a.xmp'))
+        visible=[a,b,doc,sidecar]
+        self.assertEqual(media_scope(visible), (a,b))
+        self.assertEqual(media_scope(visible,[b,hidden,doc]), (b,))
+        self.assertEqual(media_scope(visible,[doc]), ())
+        self.assertEqual(media_scope(visible,[hidden]), ())
+
+    def test_engine_excludes_nonmedia_even_without_ui(self):
+        from safe_file_engine import compute_sha256
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d).resolve()
+            a,b,doc1,doc2,xmp1,xmp2=[root/n for n in ('a.jpg','b.JPG','a.docx','b.docx','a.xmp','b.xmp')]
+            for p in (a,b,doc1,doc2,xmp1,xmp2):p.write_bytes(b'identical')
+            plan=plan_duplicates([a,b,doc1,doc2,xmp1,xmp2],root)
+            self.assertEqual([(p,k) for p,k,_ in plan],[(b,a)])
+            moved,errors=recycle_duplicates([(doc2,doc1,compute_sha256(doc1)),(xmp2,a,compute_sha256(a))],lambda p:self.fail('nonmedia recycle'))
+            self.assertEqual(moved,[])
+            self.assertEqual(len(errors),2)
+            self.assertTrue(all(p.read_bytes()==b'identical' for p in (a,b,doc1,doc2,xmp1,xmp2)))
+
+    def test_visible_media_plan_excludes_filtered_files(self):
+        from auto_dedup import media_scope
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d).resolve()
+            a,b,c=[root/n for n in ('a.jpg','b.jpg','hidden.jpg')]
+            for p in (a,b,c):p.write_bytes(b'identical')
+            plan=plan_duplicates(media_scope([a,b]),root)
+            self.assertEqual([(p,k) for p,k,_ in plan],[(b,a)])
+            self.assertEqual(plan_duplicates(media_scope([a,b],[a]),root),[])
+            self.assertTrue(c.exists())

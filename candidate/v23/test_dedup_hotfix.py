@@ -94,4 +94,11 @@ class DedupReaderBarrier(unittest.TestCase):
         src=ast.unparse(methods['_quiesce_recycle_readers'])
         for token in ('self.media_epoch += 1','self.media_pool.clear()','self.video_thumb.cancel()','self.selection_epoch += 1'):
             self.assertIn(token,src)
-        self.assertIn('self._execute_duplicate_plan(',ast.unparse(methods['find_duplicates']))
+        dedup=ast.unparse(methods['find_duplicates'])
+        self.assertIn('media_scope(visible, self.selected())',dedup)
+        self.assertNotIn('list(self.paths)',dedup)
+        self.assertIn('self.detail_proxy.rowCount()',dedup)
+        self.assertIn('self.gallery.count()',dedup)
+        self.assertIn('batch = plan[:1000]',dedup)
+        self.assertLess(dedup.index('self.preview('),dedup.index('self._execute_duplicate_plan(batch,'))
+        self.assertIn('self._execute_duplicate_plan(batch,',dedup)
