@@ -395,21 +395,16 @@ class Browser(QMainWindow):
         if mime.hasFormat("application/x-photo-manager-cut"):
             if self.apply_move(paths,self.folder):QApplication.clipboard().clear()
             return
-        targets=[self.folder/p.name for p in paths]
-        if len({str(p).casefold() for p in targets})!=len(targets) or any(p.exists() for p in targets):return self.error('目的資料夾有同名檔案，未執行貼上')
-        if QMessageBox.question(self,'貼上',f'複製 {len(paths)} 個檔案至 {self.folder}？')!=QMessageBox.StandardButton.Yes:return
-        created=[]
-        try:
-            for src,dst in zip(paths,targets):
-                with src.open('rb') as inp, dst.open('xb') as out:
-                    created.append(dst);shutil.copyfileobj(inp,out)
-                shutil.copystat(src,dst)
-        except Exception as e:
-            for dst in created:
-                try:dst.unlink()
-                except OSError:pass
-            return self.error(e)
-        self.open_folder(self.folder,False)
+        from clipboard_copy import copy_clipboard_files
+        destination=self.folder;paths=tuple(paths)
+        if QMessageBox.question(self,'貼上',f'安全複製 {len(paths)} 個檔案至 {destination}？\\n不覆寫、不刪除來源；取消在單檔完成後停止，保留已完成檔案。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+        cancel=threading.Event();progress=[(0,len(paths),None)]
+        def report(n,total,path):progress[0]=(n,total,path)
+        def finished(result):
+            completed,stopped=result
+            QMessageBox.information(self,'貼上結果',f'已驗證完成 {len(completed)}/{len(paths)} 個檔案。來源保留。'+('\\n'+stopped if stopped else ''))
+            self.open_folder(destination,False)
+        self._rename_work(lambda:copy_clipboard_files(paths,destination,self.engine,cancel=cancel,progress=report,protected=(STATE,)),finished,'安全貼上中…',control=(cancel,progress))
     def copy_image_clipboard(self):
         paths=self.selected()
         if len(paths)!=1:return self.error('請選取一張影像')
