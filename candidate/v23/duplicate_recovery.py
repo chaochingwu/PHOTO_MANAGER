@@ -80,7 +80,7 @@ class DuplicateRecovery:
 
     def _append(self,log,row):
         with log.open('a',encoding='utf-8') as stream:
-            stream.write(json.dumps(row,ensure_ascii=False,default=str)+'\\n')
+            stream.write(json.dumps(row,ensure_ascii=False,default=str)+'\n')
             stream.flush()
             os.fsync(stream.fileno())
 
@@ -154,6 +154,7 @@ class DuplicateRecovery:
                 os.rename(p,recovery)
                 moved.append(p)
                 checked_file(recovery,digest)
+                checked_file(k,digest)
                 self._append(log,dict(record,event='MOVED'))
                 if db is not None:
                     outcome=db.merge_duplicate_metadata(p,k,digest,migration_id=migration_id)
@@ -181,6 +182,7 @@ class DuplicateRecovery:
         rows=[json.loads(line) for line in log.read_text(encoding='utf-8').splitlines() if line.strip()]
         restored={r['source']:r for r in rows if r.get('event')=='RESTORED'}
         restore_intents={r['source']:r for r in rows if r.get('event')=='RESTORE_PUBLISH_PREPARED'}
+        restore_prepared={r['source']:r for r in rows if r.get('event')=='RESTORE_PREPARED'}
         count=0
         from organize import file_identity,check_identity,native_move
         for record in reversed([r for r in rows if r.get('event')=='PREPARED']):
@@ -218,6 +220,19 @@ class DuplicateRecovery:
                     count+=1
                     continue
                 raise SafetyError('復原暫存檔不存在，保留復原副本')
+            prepared=restore_prepared.get(record['source'])
+            if prepared:
+                temp=reject_links(Path(prepared['temp']))
+                if temp.exists():
+                    checked_file(temp,digest)
+                    identity=file_identity(temp)
+                    self._append(log,dict(record,event='RESTORE_PUBLISH_PREPARED',temp=str(temp),temp_identity=identity))
+                    native_move(temp,src,identity)
+                    check_identity(src,identity)
+                    checked_file(src,digest)
+                    self._append(log,dict(record,event='RESTORED',restored_identity=identity))
+                    count+=1
+                    continue
             if src.exists() or src.is_symlink():
                 raise SafetyError('原位置已有檔案，不覆寫')
             temp=src.with_name(f'.{src.name}.prismora-restore-{uuid.uuid4().hex}.tmp')
