@@ -2,6 +2,7 @@ import tempfile, unittest
 from pathlib import Path
 from catalog_db import CatalogDatabase
 from safe_move import move_files
+from organize_catalog import reconcile_organize_catalog
 
 from qa_helpers import move_without_overwrite as rename
 class TestMove(unittest.TestCase):
@@ -19,3 +20,16 @@ class TestMove(unittest.TestCase):
             rename(a,b)
         self.assertRaises(OSError,move_files,[self.a,c],self.dest,self.db,fail);self.assertTrue(self.a.exists());self.assertEqual(self.a.read_bytes(),b'photo');self.assertTrue(c.exists());self.assertFalse((self.dest/self.a.name).exists());self.assertFalse((self.dest/c.name).exists());self.assertTrue(self.db.get_photo(self.a)['favorite'])
     def test_same(self):self.assertRaises(ValueError,move_files,[self.a],self.root,self.db,rename)
+    def test_crash_after_move_before_catalog_update_is_reconciled(self):
+        target=self.dest/self.a.name
+        def move_then_raise(src,dst):
+            rename(src,dst)
+            raise OSError('simulated interruption after move')
+        with self.assertRaisesRegex(OSError,'simulated interruption'):
+            move_files([self.a],self.dest,self.db,move_then_raise)
+        self.assertFalse(self.a.exists())
+        self.assertEqual(target.read_bytes(),b'photo')
+        report=reconcile_organize_catalog(self.db,self.root/'catalog_path_history')
+        self.assertEqual(report['migrated'],1)
+        self.assertTrue(self.db.get_photo(target)['favorite'])
+        self.assertIsNone(self.db.get_photo(self.a))
