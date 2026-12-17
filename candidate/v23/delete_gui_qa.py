@@ -71,7 +71,16 @@ def _verify_delete(w,app,d,module):
         assert not candidate.exists(), ('Dedup candidate not recycled', errors)
         assert w.paths==[keeper], ('Dedup stale display paths', w.paths, keeper, errors)
         assert w.gallery.count()==1, ('Dedup stale gallery rows', w.gallery.count())
-        assert (root/'recycled'/candidate.name).read_bytes()==keeper.read_bytes()
+        from organize import RECOVERY
+        recoveries=list((root/RECOVERY).glob('*/'+candidate.name))
+        assert len(recoveries)==1, ('Dedup candidate missing from PRISMORA recoverable area', recoveries, errors)
+        assert recoveries[0].read_bytes()==keeper.read_bytes()
+        logs=w.duplicates.recent()
+        assert logs, 'Dedup operation history was not written'
+        assert w.duplicates.undo(logs[0],db=w.db)==1, 'Dedup Undo did not restore candidate'
+        assert candidate.read_bytes()==keeper.read_bytes()
+        w.paths=[keeper,candidate];w.populate();w.selection_timer.stop()
+        assert w.gallery.count()==2
         assert len(errors)==1,errors
         # Actual Windows native recycle test with generated file only.
         if os.name=='nt':

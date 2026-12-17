@@ -608,7 +608,8 @@ class Browser(QMainWindow):
     def run_folder_move(self,plan,token=None):
         from folder_move_dev13 import execute_folder_move,_read_intent
         if self.busy or self.lock_manager.state.locked:return
-        if QMessageBox.question(self,'移動／重新命名資料夾',f'來源：{plan.source}\\n目的：{plan.target}\\n同磁碟移動，保留索引，不覆寫。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+        prompt=f'來源：{plan.source}'+chr(10)+f'目的：{plan.target}'+chr(10)+'同磁碟移動，保留索引，不覆寫。'
+        if QMessageBox.question(self,'移動／重新命名資料夾',prompt,QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
         cancel=threading.Event();progress=[(0,0,None)]
         self.close_viewer()
         self.media_epoch+=1;self.detail_epoch+=1;self.selection_epoch+=1
