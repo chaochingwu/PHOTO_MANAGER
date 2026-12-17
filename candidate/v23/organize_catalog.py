@@ -81,9 +81,9 @@ def _forward_candidate(record, events):
         expected_dest = moved.get("dest_identity")
         if expected_dest:
             if not _same_identity(dst, expected_dest):
-                return None
+                raise SafetyError(f"目的檔案身分已變更，停止 Metadata 遷移：{dst}")
         elif not dst.is_file():
-            raise SafetyError(f"Journal 已完成但目的檔不存在：{dst})
+            raise SafetyError(f"Journal 已完成但目的檔不存在：{dst}")
     else:
         # PREPARED without MOVED can be the crash window after source rename.
         # Require both retained recovery original and published destination.
