@@ -43,28 +43,42 @@ def reconcile_duplicate_metadata(db, logs_dir: Path | str) -> dict:
         for source,record in prepared.items():
             try:
                 key=_migration_id(log,record)
-                if db.has_duplicate_metadata_migration(key):
-                    report["already_applied"]+=1
-                    continue
                 history=events.get(source,[])
-                moved=any(e.get("event") in ("MOVED","RESTORED") for e in history)
                 original=reject_links(Path(record["source"]))
                 keeper=reject_links(Path(record["keep"]))
                 recovery=reject_links(Path(record["recovery"]))
                 digest=record["sha256"]
+                if in_recovery(original) or in_recovery(keeper) or not in_recovery(recovery):
+                    raise SafetyError("重複檔案、保留檔或復原路徑不合法")
+                restored_event=next((e for e in reversed(history) if e.get("event")=="RESTORED"),None)
+                restore_intent=next((e for e in reversed(history) if e.get("event")=="RESTORE_PUBLISH_PREPARED"),None)
+                restore_complete=bool(restored_event)
+                if not restore_complete and restore_intent and original.exists():
+                    from organize import check_identity
+                    check_identity(original,restore_intent.get("temp_identity"))
+                    checked_file(original,digest)
+                    restore_complete=True
+                if db.has_duplicate_metadata_migration(key):
+                    if not restore_complete and db.get_photo(original) and recovery.exists():
+                        db.relocate_photo(original,recovery,migration_id=key+":recovery-path",expected_sha256=digest)
+                    if restore_complete:
+                        db.relocate_photo(recovery,original,migration_id=key+":undo",expected_sha256=digest)
+                    report["already_applied"]+=1
+                    continue
+                moved=any(e.get("event") in ("MOVED","RESTORED") for e in history)
                 if not moved and (original.exists() or not recovery.exists()):
                     continue
-                if not in_recovery(recovery):
-                    raise SafetyError("重複檔案復原路徑不合法")
                 if not recovery.is_file() or not keeper.is_file():
                     raise SafetyError("重複檔案或保留檔不存在，Metadata 未合併")
                 checked_file(recovery,digest)
                 checked_file(keeper,digest)
-                outcome=db.merge_duplicate_metadata(original,keeper,digest,migration_id=key)
+                outcome=db.merge_duplicate_metadata(original,keeper,recovery,digest,migration_id=key)
                 if outcome=="NO_DUPLICATE_METADATA":
                     report["no_metadata"]+=1
                 else:
                     report["merged"]+=1
+                if restore_complete:
+                    db.relocate_photo(recovery,original,migration_id=key+":undo",expected_sha256=digest)
                 if outcome in ("DUPLICATE_HASH_MISMATCH","ARCHIVED_KEEPER_STALE_CREATED"):
                     report["warnings"].append(f"{log.name}:{source}: Metadata 結果 {outcome}，請核對封存紀錄。")
             except Exception as exc:
@@ -157,7 +171,7 @@ class DuplicateRecovery:
                 checked_file(k,digest)
                 self._append(log,dict(record,event='MOVED'))
                 if db is not None:
-                    outcome=db.merge_duplicate_metadata(p,k,digest,migration_id=migration_id)
+                    outcome=db.merge_duplicate_metadata(p,k,recovery,digest,migration_id=migration_id)
                     if outcome in ('DUPLICATE_HASH_MISMATCH','ARCHIVED_KEEPER_STALE_CREATED'):
                         errors.append((p,f'Metadata 結果 {outcome}；原始紀錄已保留'))
             except Exception as exc:
@@ -175,7 +189,7 @@ class DuplicateRecovery:
     def recent(self):
         return sorted(self.logs.glob('*.jsonl'),key=lambda p:p.stat().st_mtime_ns,reverse=True)
 
-    def undo(self,log):
+    def undo(self,log,*,db=None):
         log=reject_links(log)
         if log.parent!=self.logs.absolute():
             raise SafetyError('無效紀錄')
@@ -205,6 +219,8 @@ class DuplicateRecovery:
                         raise SafetyError('復原目的已存在且缺少身分紀錄，不覆寫')
                     check_identity(src,expected)
                     checked_file(src,digest)
+                    if db is not None:
+                        db.relocate_photo(recovery,src,migration_id=record.get('migration_id',_migration_id(log,record))+":undo",expected_sha256=digest)
                     self._append(log,dict(record,event='RESTORED',restored_identity=expected))
                     count+=1
                     continue
@@ -216,6 +232,10 @@ class DuplicateRecovery:
                     native_move(temp,src,identity)
                     check_identity(src,identity)
                     checked_file(src,digest)
+                    if db is not None:
+                        db.relocate_photo(recovery,src,migration_id=record.get('migration_id',_migration_id(log,record))+":undo",expected_sha256=digest)
+                    if db is not None:
+                        db.relocate_photo(recovery,src,migration_id=record.get('migration_id',_migration_id(log,record))+":undo",expected_sha256=digest)
                     self._append(log,dict(record,event='RESTORED',restored_identity=identity))
                     count+=1
                     continue
@@ -244,6 +264,8 @@ class DuplicateRecovery:
             native_move(temp,src,identity)
             check_identity(src,identity)
             checked_file(src,digest)
+            if db is not None:
+                db.relocate_photo(recovery,src,migration_id=record.get('migration_id',_migration_id(log,record))+":undo",expected_sha256=digest)
             self._append(log,dict(record,event='RESTORED',restored_identity=identity))
             count+=1
         return count
