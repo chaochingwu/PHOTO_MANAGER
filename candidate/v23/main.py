@@ -1645,11 +1645,11 @@ class Browser(QMainWindow):
         paths=media_scope(visible,self.selected())
         if not paths:return self.error('目前範圍沒有可比對的照片或影片')
         def ready(plan):
-            if not plan:return QMessageBox.information(self,'重複照片','沒有完全相同的照片或影片')
+            if not plan:return QMessageBox.information(self,'重複照片','沒有可安全單檔回收的重複媒體；Live Photo 配對檔保留。')
             # Every proposed recycle path must be reviewable in the existing
             # bounded preview. Never approve unseen rows beyond its limit.
             batch=plan[:1000]
-            notice=f'本次僅回收下列 {len(batch):,} 個媒體檔，每組保留指定檔案。'
+            notice=f'本次僅回收下列 {len(batch):,} 個媒體檔，每組保留指定檔案。Live Photo 配對檔保留，不會單獨回收。'
             if len(plan)>len(batch):notice+=f'其餘 {len(plan)-len(batch):,} 個本次不處理；可重新檢查。'
             if not self.preview(['將回收的檔案','保留的檔案'],[(p,keep) for p,keep,_ in batch],'重複媒體回收預覽',notice):return
             if QMessageBox.question(self,'自動清理重複檔案',f'確定將預覽中 {len(batch)} 個重複媒體檔移至資源回收筒？',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return

@@ -69,3 +69,49 @@ class TestAutoDedup(unittest.TestCase):
             self.assertEqual([(p,k) for p,k,_ in plan],[(b,a)])
             self.assertEqual(plan_duplicates(media_scope([a,b],[a]),root),[])
             self.assertTrue(c.exists())
+
+    def test_live_photo_pair_protected_even_if_companion_hidden(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d).resolve()
+            a=root/'A.HEIC'; b=root/'B.heic'
+            a.write_bytes(b'identical image'); b.write_bytes(b'identical image')
+            am=root/'a.MoV'; bm=root/'B.MOV'
+            am.write_bytes(b'motion 1'); bm.write_bytes(b'motion 2')
+            self.assertEqual(plan_duplicates([a,b],root),[])
+            bm.write_bytes(am.read_bytes())
+            self.assertEqual(plan_duplicates([a,b,am,bm],root),[])
+            self.assertTrue(all(p.exists() for p in (a,b,am,bm)))
+
+    def test_standalone_media_remains_eligible(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d).resolve()
+            for ext in ('.heif','.mov','.jpg'):
+                a=root/('a'+ext); b=root/('b'+ext)
+                a.write_bytes(ext.encode()); b.write_bytes(ext.encode())
+                # Use different stems across format fixtures to avoid pairing.
+                plan=plan_duplicates([a,b],root)
+                self.assertEqual([(p,k) for p,k,_ in plan],[(b,a)])
+                a.unlink(); b.unlink()
+
+    def test_companion_created_after_preview_blocks_recycle(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d).resolve()
+            a=root/'a.heic'; b=root/'b.HEIC'
+            a.write_bytes(b'same'); b.write_bytes(b'same')
+            plan=plan_duplicates([a,b],root)
+            self.assertEqual(len(plan),1)
+            (root/'B.MoV').write_bytes(b'new companion')
+            moved,errors=recycle_duplicates(plan,lambda _:self.fail('must preserve pair'))
+            self.assertEqual(moved,[])
+            self.assertEqual(len(errors),1)
+            self.assertIn('Live Photo',errors[0][1])
+            self.assertEqual(b.read_bytes(),b'same')
+
+    def test_jpeg_motion_pair_and_ambiguous_pair_preserved(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d).resolve()
+            a=root/'a.jpg'; b=root/'b.JPG'
+            a.write_bytes(b'same'); b.write_bytes(b'same')
+            (root/'b.mov').write_bytes(b'motion')
+            (root/'b.heif').write_bytes(b'ambiguous still')
+            self.assertEqual(plan_duplicates([a,b],root),[])
