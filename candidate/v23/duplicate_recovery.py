@@ -8,7 +8,7 @@ import uuid
 from organize import checked_file, in_recovery, RECOVERY
 from safe_file_engine import SafetyError, compute_sha256
 from takeout import reject_links
-from library_scan import MEDIA
+from takeout import MEDIA
 
 
 def _migration_id(log: Path, record: dict) -> str:
