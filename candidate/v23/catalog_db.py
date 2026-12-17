@@ -103,6 +103,7 @@ class CatalogDatabase:
                 migration_id TEXT PRIMARY KEY,
                 duplicate_path TEXT NOT NULL,
                 keeper_path TEXT NOT NULL,
+                recovery_path TEXT NOT NULL DEFAULT '',
                 sha256 TEXT NOT NULL,
                 outcome TEXT NOT NULL,
                 created_at REAL NOT NULL DEFAULT (julianday('now'))
@@ -127,6 +128,11 @@ class CatalogDatabase:
             CREATE INDEX IF NOT EXISTS idx_photo_tags_tag_id ON photo_tags(tag_id);
             """
         )
+        # Idempotent schema migration for databases created by an earlier
+        # RC build that had duplicate metadata history but no recovery_path.
+        columns={row["name"] for row in self.conn.execute("PRAGMA table_info(duplicate_metadata_migrations);").fetchall()}
+        if "recovery_path" not in columns:
+            self.conn.execute("ALTER TABLE duplicate_metadata_migrations ADD COLUMN recovery_path TEXT NOT NULL DEFAULT '';")
 
     @staticmethod
     def _norm_path(file_path: Path | str) -> str:
@@ -378,17 +384,19 @@ class CatalogDatabase:
         self,
         duplicate_path: Path | str,
         keeper_path: Path | str,
+        recovery_path: Path | str,
         expected_sha256: str,
         *,
         migration_id: str,
     ) -> str:
-        """Merge duplicate metadata into the keeper; retain the duplicate row for Undo."""
+        """Merge metadata into the keeper and move the duplicate row to its real recovery path."""
         duplicate_norm=self._norm_path(duplicate_path)
         keeper_norm=self._norm_path(keeper_path)
+        recovery_norm=self._norm_path(recovery_path)
         digest=str(expected_sha256).lower()
         migration_id=str(migration_id).strip()
-        if duplicate_norm==keeper_norm:
-            raise CatalogError("重複檔與保留檔不可相同")
+        if len({duplicate_norm,keeper_norm,recovery_norm})!=3:
+            raise CatalogError("重複檔、保留檔及復原檔路徑不可相同")
         if len(digest)!=64 or any(c not in "0123456789abcdef" for c in digest):
             raise CatalogError("重複媒體 SHA256 無效")
         if not migration_id or len(migration_id)>256:
@@ -411,6 +419,8 @@ class CatalogDatabase:
             outcome="NO_DUPLICATE_METADATA"
             if duplicate:
                 if duplicate["sha256"] and duplicate["sha256"]!=digest:
+                    # Keep the untrusted metadata attached to its old path;
+                    # do not merge it into a different, hash-verified asset.
                     outcome="DUPLICATE_HASH_MISMATCH"
                 else:
                     duplicate_id=int(duplicate["photo_id"])
@@ -453,11 +463,17 @@ class CatalogDatabase:
                         self._attach_tags_in_tx(int(cursor.lastrowid),duplicate_tags)
                         if outcome!="ARCHIVED_KEEPER_STALE_CREATED":
                             outcome="CREATED_KEEPER"
+                    if conn.execute("SELECT 1 FROM photos WHERE file_path=?;",(recovery_norm,)).fetchone():
+                        raise CatalogError("復原路徑已有 Metadata 索引，停止重複 Metadata 遷移")
+                    conn.execute(
+                        "UPDATE photos SET file_path=?,sha256=?,updated_at=julianday('now') WHERE photo_id=?;",
+                        (recovery_norm,digest,duplicate_id),
+                    )
             conn.execute(
                 """INSERT INTO duplicate_metadata_migrations
-                   (migration_id,duplicate_path,keeper_path,sha256,outcome)
-                   VALUES (?,?,?,?,?);""",
-                (migration_id,duplicate_norm,keeper_norm,digest,outcome),
+                   (migration_id,duplicate_path,keeper_path,recovery_path,sha256,outcome)
+                   VALUES (?,?,?,?,?,?);""",
+                (migration_id,duplicate_norm,keeper_norm,recovery_norm,digest,outcome),
             )
         return outcome
 
