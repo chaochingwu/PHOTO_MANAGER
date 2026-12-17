@@ -90,7 +90,6 @@ def execute(pairs, db, move=None):
                 db._relocate_photo_in_tx(
                     conn, db._norm_path(src), db._norm_path(dst), migration_id
                 )
-        _append_journal(log, {"event": "END", "count": len(done)})
     except Exception as exc:
         failures = []
         for src, dst, record in reversed(done):
@@ -109,4 +108,10 @@ def execute(pairs, db, move=None):
             ) from exc
         _append_journal(log, {"event": "ROLLED_BACK", "count": len(done)})
         raise
+    # The DB transaction has committed; a missing END marker must never
+    # trigger a file rollback after the catalog path updates are durable.
+    try:
+        _append_journal(log, {"event": "END", "count": len(done)})
+    except OSError:
+        pass
     return [(src, dst) for src, dst, _ in done]

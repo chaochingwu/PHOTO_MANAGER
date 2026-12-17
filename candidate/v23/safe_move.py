@@ -69,7 +69,6 @@ def move_files(paths, folder, db, rename=None):
                 db._relocate_photo_in_tx(
                     conn, db._norm_path(src), db._norm_path(dst), migration_id
                 )
-        _append(log, {"event": "END", "count": len(done)})
     except Exception as exc:
         failures = []
         for src, dst, record in reversed(done):
@@ -88,4 +87,10 @@ def move_files(paths, folder, db, rename=None):
             ) from exc
         _append(log, {"event": "ROLLED_BACK", "count": len(done)})
         raise
+    # A failed terminal marker is non-fatal after the SQLite transaction
+    # commits; never reverse files after their catalog migration is durable.
+    try:
+        _append(log, {"event": "END", "count": len(done)})
+    except OSError:
+        pass
     return [(src, dst) for src, dst, _ in done]
