@@ -45,7 +45,7 @@ def plan_names(paths, stems):
 
 def _append_journal(path, record):
     with Path(path).open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(record, ensure_ascii=False, default=str) + "\\n")
+        stream.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
         stream.flush()
         os.fsync(stream.fileno())
 
