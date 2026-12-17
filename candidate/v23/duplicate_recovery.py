@@ -71,7 +71,7 @@ def reconcile_duplicate_metadata(db, logs_dir: Path | str) -> dict:
                     checked_file(original,digest)
                     restore_complete=True
                 if db.has_duplicate_metadata_migration(key):
-                    if not restore_complete and db.get_photo(original) and recovery.exists():
+                    if not restore_complete and not original.exists() and db.get_photo(original) and recovery.exists():
                         db.relocate_photo(original,recovery,migration_id=key+":recovery-path",expected_sha256=digest)
                     if restore_complete:
                         db.relocate_photo(recovery,original,migration_id=key+":undo",expected_sha256=digest)
