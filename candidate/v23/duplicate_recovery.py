@@ -8,6 +8,7 @@ import uuid
 from organize import checked_file, in_recovery, RECOVERY
 from safe_file_engine import SafetyError, compute_sha256
 from takeout import reject_links
+from library_scan import MEDIA
 
 
 def _migration_id(log: Path, record: dict) -> str:
@@ -15,6 +16,13 @@ def _migration_id(log: Path, record: dict) -> str:
         return str(record["migration_id"])
     raw="\\0".join((log.name,str(record.get("source","")),str(record.get("keep",""))))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _restore_temp_path(source: Path, raw_path) -> Path:
+    temp=reject_links(Path(raw_path))
+    if temp.parent!=source.parent or not temp.name.startswith(f".{source.name}.prismora-restore-") or not temp.name.endswith(".tmp"):
+        raise SafetyError("重複檔案復原暫存路徑不合法")
+    return temp
 
 
 def reconcile_duplicate_metadata(db, logs_dir: Path | str) -> dict:
@@ -50,6 +58,10 @@ def reconcile_duplicate_metadata(db, logs_dir: Path | str) -> dict:
                 digest=record["sha256"]
                 if in_recovery(original) or in_recovery(keeper) or not in_recovery(recovery):
                     raise SafetyError("重複檔案、保留檔或復原路徑不合法")
+                if original.suffix.lower() not in MEDIA or keeper.suffix.lower() not in MEDIA:
+                    raise SafetyError("重複清理 Journal 含非媒體檔")
+                if recovery.parent.parent!=original.parent/RECOVERY or recovery.name!=original.name:
+                    raise SafetyError("重複檔案復原路徑與來源不一致")
                 restored_event=next((e for e in reversed(history) if e.get("event")=="RESTORED"),None)
                 restore_intent=next((e for e in reversed(history) if e.get("event")=="RESTORE_PUBLISH_PREPARED"),None)
                 restore_complete=bool(restored_event)
@@ -138,6 +150,8 @@ class DuplicateRecovery:
         for p,k,digest in actions:
             if p==k or in_recovery(p) or in_recovery(k):
                 raise SafetyError('無效來源')
+            if p.suffix.lower() not in MEDIA or k.suffix.lower() not in MEDIA:
+                raise SafetyError('僅允許媒體檔案參與重複清理')
             self._check_pair(p)
             checked_file(p,digest)
             checked_file(k,digest)
@@ -206,13 +220,15 @@ class DuplicateRecovery:
                 continue
             if not recovery.exists():
                 continue
-            if in_recovery(src) or not in_recovery(recovery):
+            if in_recovery(src) or not in_recovery(recovery) or src.suffix.lower() not in MEDIA:
                 raise SafetyError('無效復原路徑')
+            if recovery.parent.parent!=src.parent/RECOVERY or recovery.name!=src.name:
+                raise SafetyError('復原路徑與原始檔案不一致')
             checked_file(recovery,digest)
             reject_links(src)
             intent=restore_intents.get(record['source'])
             if intent:
-                temp=reject_links(Path(intent['temp']))
+                temp=_restore_temp_path(src,intent['temp'])
                 expected=intent.get('temp_identity')
                 if src.exists():
                     if not expected:
@@ -240,7 +256,7 @@ class DuplicateRecovery:
                 raise SafetyError('復原暫存檔不存在，保留復原副本')
             prepared=restore_prepared.get(record['source'])
             if prepared:
-                temp=reject_links(Path(prepared['temp']))
+                temp=_restore_temp_path(src,prepared['temp'])
                 if temp.exists():
                     checked_file(temp,digest)
                     identity=file_identity(temp)
