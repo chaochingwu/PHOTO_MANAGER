@@ -142,7 +142,7 @@ class DuplicateRecovery:
         if paired and any(q.stem.casefold()==p.stem.casefold() and q.suffix.lower() in paired for q in p.parent.iterdir()):
             raise SafetyError('Live Photo 配對檔暫不支援單獨清除')
 
-    def execute(self,actions,*,db=None,cancel=None,progress=None):
+    def execute(self,actions,*,db=None,cancel=None,progress=None,return_details=False):
         actions=tuple(actions)
         selected={a[0] for a in actions}
         if len(selected)!=len(actions) or any(a[1] in selected for a in actions):
@@ -198,7 +198,7 @@ class DuplicateRecovery:
             self._append(log,{'event':'END','count':len(moved),'errors':len(errors)})
         except OSError:
             pass
-        return log,moved,errors
+        return (log,moved,errors) if return_details else (log,len(moved))
 
     def recent(self):
         return sorted(self.logs.glob('*.jsonl'),key=lambda p:p.stat().st_mtime_ns,reverse=True)

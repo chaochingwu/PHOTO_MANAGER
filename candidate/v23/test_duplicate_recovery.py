@@ -44,7 +44,7 @@ class DuplicateRecoveryTests(unittest.TestCase):
         return Path(next(x['recovery'] for x in rows if x.get('event')=='PREPARED'))
 
     def test_execute_creates_recovery_history_and_merges_metadata(self):
-        log,moved,errors=self.recovery.execute(self.action(),db=self.db)
+        log,moved,errors=self.recovery.execute(self.action(),db=self.db,return_details=True)
         self.assertEqual(moved,[self.duplicate])
         self.assertEqual(errors,[])
         self.assertFalse(self.duplicate.exists())
@@ -125,7 +125,7 @@ class DuplicateRecoveryTests(unittest.TestCase):
     def test_cancel_stops_at_file_boundary_without_moving_source(self):
         cancel=Event()
         cancel.set()
-        log,moved,errors=self.recovery.execute(self.action(),db=self.db,cancel=cancel)
+        log,moved,errors=self.recovery.execute(self.action(),db=self.db,cancel=cancel,return_details=True)
         self.assertEqual(moved,[])
         self.assertTrue(errors)
         self.assertTrue(self.duplicate.exists())

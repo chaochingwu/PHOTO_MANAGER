@@ -1674,7 +1674,7 @@ class Browser(QMainWindow):
             if len(plan)>len(batch):notice+=f'其餘 {len(plan)-len(batch):,} 個本次不處理；可重新檢查。'
             if not self.preview(['將移入可復原區的檔案','保留的檔案'],[(p,keep) for p,keep,_ in batch],'重複媒體回收預覽',notice):return
             if QMessageBox.question(self,'自動清理重複檔案',f'確定將預覽中 {len(batch)} 個重複媒體移入 PRISMORA 可復原區？可使用「復原重複照片」還原原路徑。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
-            self._execute_duplicate_plan(batch)
+            self._execute_duplicate_plan(batch,None,None)
         cancel=threading.Event();progress=[(0,0,None)]
         def report(n,total,path):progress[0]=(n,total,path)
         self._rename_work(lambda:plan_duplicates(paths,self.folder,cancel=cancel,progress=report),lambda plan:ready(plan) if not cancel.is_set() else None,'正在比對重複檔案…',control=(cancel,progress))
@@ -1689,7 +1689,7 @@ class Browser(QMainWindow):
             if not wait_for_readers(15000):
                 raise SafetyError('媒體讀取工作未能安全停止，取消重複檔案操作')
             with CatalogDatabase(self.db.db_path) as worker_db:
-                _,moved,errors=self.duplicates.execute(actions,db=worker_db,cancel=cancel,progress=progress)
+                _,moved,errors=self.duplicates.execute(actions,db=worker_db,cancel=cancel,progress=progress,return_details=True)
             return moved,errors
         def reconcile_after():
             report=reconcile_duplicate_metadata(self.db,self.duplicates.logs)
