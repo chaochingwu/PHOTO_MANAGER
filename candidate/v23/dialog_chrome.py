@@ -1,5 +1,6 @@
 """Apply PRISMORA's dark chrome to its own Qt dialogs, not OS dialogs."""
 import ctypes
+import json
 import logging
 import sys
 from ctypes import wintypes
@@ -56,7 +57,13 @@ def install_dialog_chrome(app):
                 # Do not force creation of an HWND for a native OS file picker.
                 if isinstance(obj, QFileDialog) and not obj.testOption(QFileDialog.Option.DontUseNativeDialog):
                     return False
-                results = apply_dark_caption(int(obj.winId()), build, setter)
+                hwnd = int(obj.winId())
+                results = apply_dark_caption(hwnd, build, setter)
+                # CAPTION_COLOR and TEXT_COLOR are documented setter-only attributes.
+                # Persist the real native call results on the QObject (also survives
+                # a different Python wrapper for a static Qt modal dialog).
+                obj.setProperty('prismoraDwmCaptionStatus', json.dumps({
+                    'hwnd': hwnd, 'build': build, 'results': results}))
                 if build >= 22000 and (results[CAPTION_COLOR] or results[TEXT_COLOR]):
                     logging.warning('DWM caption attributes failed: %s', results)
                 elif results[DARK_MODE] and results.get(LEGACY_DARK_MODE, -1):
@@ -70,7 +77,12 @@ def install_dialog_chrome(app):
     return event_filter
 
 
-def read_caption(hwnd, attribute):
-    value = ctypes.c_uint32()
-    hr = _dwm_function('DwmGetWindowAttribute')(hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value))
-    return hr, value.value
+def require_caption_applied(status, hwnd):
+    """Validate real Show-event setter results; not a visual pixel assertion."""
+    record = json.loads(status or '{}')
+    assert record.get('hwnd') == hwnd, ('DWM status missing or stale HWND', record)
+    assert record.get('build', 0) >= 22000, ('DWM unsupported build', record)
+    results = record.get('results', {})
+    for attr in (CAPTION_COLOR, TEXT_COLOR):
+        assert results.get(str(attr)) == 0, ('DWM setter failed or missing', attr, results)
+    return results

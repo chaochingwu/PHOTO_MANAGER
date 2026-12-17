@@ -49,18 +49,17 @@ def verify_chrome(w, app, output):
 
 
 def verify_dialog_chrome(w, app):
-    """Native DWM readback; actual Windows rendering remains a visual gate."""
+    """Verify native DWM setter success on actual Qt dialogs; pixels need visual QA."""
     import sys
     if sys.platform != 'win32' or sys.getwindowsversion().build < 22000:
         print('Dialog caption Windows 11 gate not applicable', flush=True)
         return
     from PySide6.QtWidgets import QDialog, QInputDialog, QMessageBox
     from PySide6.QtCore import QTimer
-    from dialog_chrome import read_caption, CAPTION_COLOR, TEXT_COLOR, CAPTION, TEXT
+    from dialog_chrome import require_caption_applied
     def check(d):
-        for attr, expected in ((CAPTION_COLOR, CAPTION), (TEXT_COLOR, TEXT)):
-            hr, value = read_caption(int(d.winId()), attr)
-            assert hr == 0 and value == expected, (type(d).__name__, attr, hr, value)
+        results = require_caption_applied(d.property('prismoraDwmCaptionStatus'), int(d.winId()))
+        print('DWM setter status:',type(d).__name__,results,flush=True)
     for d in (QDialog(w), QMessageBox(w), QInputDialog(w), QMessageBox()):
         d.setWindowTitle('PRISMORA dialog QA')
         try:
@@ -88,7 +87,7 @@ def verify_dialog_chrome(w, app):
     QTimer.singleShot(3000, lambda: [d.reject() for d in app.topLevelWidgets() if isinstance(d, QInputDialog) and d.isVisible() and d.windowTitle()=='PRISMORA rename QA'])
     _, ok = QInputDialog.getText(w, 'PRISMORA rename QA', 'New name')
     assert not ok and not errors, errors
-    print('Windows DWM dialog caption readback PASS', flush=True)
+    print('Windows DWM dialog caption native setters PASS (visual colour remains a separate gate)', flush=True)
 
 
 def verify_window_placement(w, app):

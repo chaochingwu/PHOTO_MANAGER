@@ -1,7 +1,8 @@
 import ctypes
+import json
 import unittest
 from unittest.mock import patch
-from dialog_chrome import apply_dark_caption, install_dialog_chrome, CAPTION, TEXT
+from dialog_chrome import apply_dark_caption, install_dialog_chrome, require_caption_applied, CAPTION, TEXT
 
 
 class DialogChromeTests(unittest.TestCase):
@@ -34,3 +35,12 @@ class DialogChromeTests(unittest.TestCase):
     def test_non_windows_no_qt_required(self):
         with patch('dialog_chrome.sys.platform','linux'):
             self.assertIsNone(install_dialog_chrome(None))
+
+    def test_native_setter_status_gate(self):
+        record={'hwnd':123,'build':22631,'results':{'20':0,'35':0,'36':0}}
+        self.assertEqual(require_caption_applied(json.dumps(record),123),record['results'])
+        for changes in ({'hwnd':456},{'build':19045},{'results':{'35':-2147024809,'36':0}},{'results':{'35':0}}):
+            with self.assertRaises(AssertionError):
+                require_caption_applied(json.dumps(dict(record,**changes)),123)
+        with self.assertRaises(AssertionError):
+            require_caption_applied(None,123)
