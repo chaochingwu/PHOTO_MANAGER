@@ -1658,20 +1658,21 @@ class Browser(QMainWindow):
         if self.busy:return self.error('已有操作正在執行')
         if execute is None:
             from auto_dedup import recycle_after_readers as execute
-        plan=tuple(plan)
+        from auto_dedup import recycle_with_display_aliases
+        plan=tuple(plan);displayed=tuple(self.paths)
         self._quiesce_recycle_readers()
         cancel=threading.Event();progress=[(0,len(plan),None)]
         def report(n,total,path):progress[0]=(n,total,path)
         def done(result):
-            moved,errors=result
+            moved,errors,removed=result
             logging.info('Dedup UI refresh begin: %d recycled, %d retained',len(moved),len(errors))
-            self._refresh_deleted_paths(moved)
+            self._refresh_deleted_paths(removed)
             if not moved:self.selection_changed()
             logging.info('Dedup UI refresh complete')
             details='\n'.join(f'{p.name}: {e}' for p,e in errors[:20])
             QMessageBox.information(self,'重複檔案清理結果',f'已回收 {len(moved)} 個，保留未處理 {len(errors)} 個。'+('\n'+details if details else ''))
             logging.info('Dedup result dialog closed')
-        self._rename_work(lambda:execute(plan,trash,self.media_pool.waitForDone,cancel=cancel,progress=report),done,'正在清理重複檔案…',control=(cancel,progress),failed=self.selection_changed)
+        self._rename_work(lambda:recycle_with_display_aliases(plan,displayed,execute,trash,self.media_pool.waitForDone,cancel=cancel,progress=report),done,'正在清理重複檔案…',control=(cancel,progress),failed=self.selection_changed)
     def undo_duplicates(self):
         logs=self.duplicates.recent()
         if not logs:return self.error('沒有重複照片清除紀錄')

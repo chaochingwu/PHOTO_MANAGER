@@ -67,7 +67,10 @@ def _verify_delete(w,app,d,module):
                 assert w.busy and candidate.exists(),'Dedup recycled before media reader finished'
             finally:release.set()
             wait()
-        assert keeper.exists() and not candidate.exists() and w.paths==[keeper]
+        assert keeper.exists(), 'Dedup keeper missing'
+        assert not candidate.exists(), ('Dedup candidate not recycled', errors)
+        assert w.paths==[keeper], ('Dedup stale display paths', w.paths, keeper, errors)
+        assert w.gallery.count()==1, ('Dedup stale gallery rows', w.gallery.count())
         assert (root/'recycled'/candidate.name).read_bytes()==keeper.read_bytes()
         assert len(errors)==1,errors
         # Actual Windows native recycle test with generated file only.

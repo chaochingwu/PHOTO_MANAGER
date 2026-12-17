@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
-from auto_dedup import plan_duplicates, recycle_after_readers
+from auto_dedup import plan_duplicates, recycle_after_readers, recycle_with_display_aliases
 
 
 class DedupReaderBarrier(unittest.TestCase):
@@ -54,6 +54,35 @@ class DedupReaderBarrier(unittest.TestCase):
         trash = Mock(side_effect=PermissionError('synthetic access denied'))
         moved, errors = recycle_after_readers(self.plan, trash, lambda _:True)
         self.assertFalse(moved); self.assertIn('access denied',errors[0][1]); self.assertTrue(self.b.exists())
+
+    def test_display_aliases_only_successful_recycle_and_before_mutation(self):
+        import os
+        from unittest.mock import patch
+        from catalog_search import path_key
+        alias = self.b.parent/'SHORT~1'/self.b.name
+        other = self.a.parent/'other'/self.b.name
+        key = path_key(self.b)
+        def resolve(p, **kwargs):
+            self.assertTrue(self.b.exists(), 'resolved after recycling')
+            return key if p == alias else path_key(p, **kwargs)
+        def trash(p):
+            Path(p).rename(Path(p).with_suffix('.recycled'))
+        with patch('catalog_search.path_key', side_effect=resolve):
+            moved, errors, removed = recycle_with_display_aliases(self.plan, [self.a, alias, other], recycle_after_readers, trash, lambda _:True)
+        self.assertEqual((moved, errors), ([self.b], []))
+        self.assertEqual(set(removed), {self.b, alias})
+        self.assertTrue(self.a.exists())
+
+    def test_display_aliases_recycle_failure_retains_rows(self):
+        alias = self.b.parent/'SHORT~1'/self.b.name
+        from unittest.mock import patch
+        from catalog_search import path_key
+        key = path_key(self.b)
+        with patch('catalog_search.path_key', return_value=key):
+            moved, errors, removed = recycle_with_display_aliases(self.plan, [alias], recycle_after_readers, Mock(side_effect=PermissionError('locked')), lambda _:True)
+        self.assertEqual((moved, removed), ([], []))
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(self.b.exists())
 
     def test_ui_contract(self):
         tree=ast.parse(Path(__file__).with_name('main.py').read_text(encoding='utf-8'))

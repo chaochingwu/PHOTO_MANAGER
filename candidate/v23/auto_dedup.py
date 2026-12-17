@@ -49,3 +49,31 @@ def recycle_after_readers(plan, trash, wait_for_readers, *, cancel=None, progres
     result=recycle_duplicates(plan,trash,cancel=cancel,progress=progress)
     logging.info('Dedup recycle complete: %d recycled, %d retained',len(result[0]),len(result[1]))
     return result
+
+def recycle_with_display_aliases(plan, displayed, execute, trash, wait_for_readers, *, cancel=None, progress=None):
+    """Map canonical plan paths to Gallery spellings before recycling any file.
+
+    Only successful recycle results invalidate display keys. This mapping is
+    for presentation, never authorization to recycle or follow a link.
+    """
+    import os
+    from pathlib import Path
+    from catalog_search import path_key
+    plan = tuple(plan)
+    def key(p):
+        return os.path.normcase(os.path.abspath(os.fspath(p)))
+    aliases = {key(p): [] for p, _, _ in plan}
+    names = {Path(p).name.casefold() for p, _, _ in plan}
+    parents = {}
+    for p in displayed:
+        if cancel is not None and cancel.is_set():
+            break
+        if Path(p).name.casefold() in names:
+            canonical = path_key(p, scanned_parents=parents)
+            if canonical in aliases:
+                aliases[canonical].append(p)
+    moved, errors = execute(plan, trash, wait_for_readers, cancel=cancel, progress=progress)
+    # Do not resolve a removed file after recycling; its spelling may no longer
+    # be expandable by Windows. Keep all known Gallery aliases of moved files.
+    removed = list(dict.fromkeys(p for item in moved for p in (item, *aliases.get(key(item), ()))))
+    return moved, errors, removed
