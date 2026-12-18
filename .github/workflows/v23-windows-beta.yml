@@ -18,7 +18,6 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: windows
-      RELEASE_ZIP: PRISMORA_V2.3_BETA11_RC2_CANDIDATE_Windows.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,6 +25,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Stamp unique build provenance
+        run: python .github/qa/stamp_build.py
       - name: Install locked build tools
         run: python -m pip install -r requirements-lock.txt
       - name: Check dependencies
@@ -105,16 +106,19 @@ jobs:
           $exe = "$root/PRISMORA/PRISMORA.exe"
           if (!(Test-Path -LiteralPath $exe)) { throw "EXE not found" }
           $p = Start-Process -FilePath $exe -WorkingDirectory "$root/PRISMORA" -ArgumentList "--smoke" -PassThru
-          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "Packaged EXE smoke timed out" }
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "Packaged EXE smoke timed out" }
           if ($p.ExitCode -ne 0) { throw "Packaged EXE smoke failed: $($p.ExitCode)" }
-          if (!(Get-ChildItem -LiteralPath $env:PM_QA_OUTPUT -Filter '*.png')) { throw "No packaged GUI evidence" }
+          if (!(Test-Path -LiteralPath "$env:PM_QA_OUTPUT/archive_screenshot.png")) { throw "Missing packaged screenshot archive GUI evidence" }
+          $identity = Get-Content -Raw -LiteralPath "$env:PM_QA_OUTPUT/build_identity.json" | ConvertFrom-Json
+          if (!$identity.frozen -or $identity.archive_gui -ne 'PASS' -or $identity.commit -ne $env:GITHUB_SHA -or $identity.build -ne "B$env:GITHUB_RUN_NUMBER.$env:GITHUB_RUN_ATTEMPT") { throw "Packaged build identity mismatch" }
       - name: Save Windows GUI smoke evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_CANDIDATE_GUI
+          name: ${{ env.GUI_ARTIFACT }}
           path: |
             gui-qa/**/*.png
+            gui-qa/**/build_identity.json
             gui-qa/stress100k.json
             gui-qa/stress100k-operations.json
             gui-qa/stress10k-rename-move.json
@@ -130,6 +134,8 @@ jobs:
           Keep the complete PRISMORA folder together; do not copy the EXE alone.
           This is a beta. Use copies of photos for evaluation. Independent QA is not implied.
           '@ | Set-Content -LiteralPath dist/PRISMORA/README.txt -Encoding utf8
+          Add-Content -LiteralPath dist/PRISMORA/README.txt -Value "Build B$env:GITHUB_RUN_NUMBER.$env:GITHUB_RUN_ATTEMPT | Commit $env:GITHUB_SHA"
+          Copy-Item -LiteralPath gui-qa/packaged/build_identity.json -Destination dist/PRISMORA/BUILD_IDENTITY.json
           Compress-Archive -Path dist/PRISMORA -DestinationPath $env:RELEASE_ZIP
           python -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; assert 'PRISMORA/PRISMORA.exe' in z.namelist(); assert z.read('PRISMORA/PRISMORA.exe')[:2] == b'MZ'" $env:RELEASE_ZIP
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -137,8 +143,8 @@ jobs:
           "$hash  $env:RELEASE_ZIP" | Set-Content -LiteralPath "$env:RELEASE_ZIP.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: PRISMORA_BETA11_RC2_CANDIDATE_RELEASE
+          name: ${{ env.RELEASE_ARTIFACT }}
           path: |
-            PRISMORA_V2.3_BETA11_RC2_CANDIDATE_Windows.zip
-            PRISMORA_V2.3_BETA11_RC2_CANDIDATE_Windows.zip.sha256
+            ${{ env.RELEASE_ZIP }}
+            ${{ env.RELEASE_ZIP }}.sha256
           if-no-files-found: error

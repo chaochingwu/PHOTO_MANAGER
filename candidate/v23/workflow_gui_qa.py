@@ -50,9 +50,10 @@ def verify_thumbnail_shortcuts(w, app):
 def verify_archive_dialog(w, app, directory):
     """Drive the actual combined dialog, using synthetic paths only; no file mutation."""
     from PySide6.QtCore import QTimer
-    from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLineEdit, QComboBox, QSpinBox, QTableWidget, QCheckBox
+    import os
+    from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLineEdit, QComboBox, QSpinBox, QTableWidget, QCheckBox, QScrollArea
     root=Path(directory)/'archive-dialog-qa';root.mkdir();dst=root/'library';dst.mkdir()
-    p=root/'IMG_0001.jpg';p.write_bytes(b'photo');shot=root/'Screenshot_2026-12-18.PNG';shot.write_bytes(b'shot');errors=[]
+    p=root/'IMG_0001.jpg';p.write_bytes(b'photo');shot=root/'Screenshot_2026-12-18.PNG';shot.write_bytes(b'shot');errors=[];plans=[]
     def drive():
         d=app.activeModalWidget()
         try:
@@ -67,23 +68,30 @@ def verify_archive_dialog(w, app, directory):
             assert d.findChild(QTableWidget,'archiveLivePreview').item(0,1).text().replace('\\','/')=='2025/08/2025-08-16_旅行_0009.jpg'
             route=d.findChild(QCheckBox,'archiveScreenshotRoute');assert not route.isChecked()
             names=d.findChild(QComboBox,'archiveScreenshotName');assert names.currentIndex()==0
+            scroll=d.findChild(QScrollArea);assert scroll.verticalScrollBar().value()==0
+            assert scroll.viewport().rect().contains(route.mapTo(scroll.viewport(),route.rect().center())), 'Screenshot option must be visible without scrolling'
+            assert scroll.viewport().rect().contains(names.mapTo(scroll.viewport(),names.rect().center())), 'Screenshot naming must be visible without scrolling'
             route.setChecked(True);names.setCurrentIndex(1)
             live=d.findChild(QTableWidget,'archiveLivePreview')
             assert live.item(1,1).text().replace('\\','/')=='SCREENSHOTS/2025/08/截圖_2025-08-16_0009.PNG'
             names.setCurrentIndex(2)
             assert live.item(1,1).text().replace('\\','/')=='SCREENSHOTS/2025/08/截圖_2025_0009.PNG'
             assert '截圖' in live.item(1,2).text()
+            if os.environ.get('PM_QA_OUTPUT'):
+                app.processEvents()
+                assert d.grab().save(str(Path(os.environ['PM_QA_OUTPUT'])/'archive_screenshot.png'))
             op.setCurrentIndex(1)
             d.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).click()
         except BaseException as exc:
             errors.append(exc)
             if isinstance(d,QDialog):d.reject()
-    QTimer.singleShot(100,drive)
-    result=w.naming_dialog(True,archive_paths=(p,shot))
+    with patch.object(w,'selected',return_value=[p,shot]), patch.object(w,'choose_organize_paths',return_value=[p,shot]), patch.object(w,'organize_plan',side_effect=lambda *args: plans.append(args)):
+        QTimer.singleShot(100,drive)
+        w.commands['批次改名與歸檔…'].trigger()
     assert not errors,errors
-    assert result is not None
-    target,move,namer=result
-    assert target==dst and move and namer(p,0,None).replace('\\','/')=='2025/08/2025-08-16_旅行_0009.jpg'
+    assert len(plans)==1,plans
+    paths,target,namer,in_place=plans[0]
+    assert paths==(p,shot) and target==dst and not in_place and namer(p,0,None).replace('\\','/')=='2025/08/2025-08-16_旅行_0009.jpg'
     assert namer(shot,1,None).replace('\\','/')=='SCREENSHOTS/2025/08/截圖_2025_0009.PNG'
     assert p.read_bytes()==b'photo' and shot.read_bytes()==b'shot' and not list(dst.iterdir())
     print('GUI combined archive dialog: actual controls, preview, safe mode and plan only PASS',flush=True)

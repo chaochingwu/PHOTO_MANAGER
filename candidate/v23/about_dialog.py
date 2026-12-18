@@ -1,7 +1,7 @@
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon, QFont, QPixmap
 from PySide6.QtWidgets import QDialog, QVBoxLayout, QLabel, QPushButton
-from build_info import PRODUCT_NAME, VERSION, BUILD, BUILD_DATE
+from build_info import PRODUCT_NAME, VERSION, BUILD, BUILD_DATE, BUILD_COMMIT
 from ui_theme import ASSETS
 
 def create_about(parent):
@@ -32,6 +32,7 @@ def create_about(parent):
     label('V'+VERSION,'aboutVersion',12,True)
     label('Build '+BUILD,'aboutBuild',10)
     label('建置日期：'+BUILD_DATE,'aboutDate',10)
+    label('Commit '+BUILD_COMMIT,'aboutCommit',9)
     label('Windows · Beta 候選版','aboutStatus',9).setStyleSheet('color: #B7BEC8;')
     ok=QPushButton('確定');ok.setDefault(True);ok.clicked.connect(dialog.accept);layout.addWidget(ok)
     return dialog

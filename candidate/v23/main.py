@@ -15,7 +15,7 @@ from library_scan import scan_files,recycle_files,scan_import_sources
 from folder_actions import checked_folder, create_child, folder_contents, plan_folder_copy, execute_folder_copy
 from ui_theme import stylesheet,ASSETS
 from dialog_chrome import install_dialog_chrome
-from build_info import PRODUCT_NAME, VERSION, BUILD, BUILD_DATE
+from build_info import PRODUCT_NAME, VERSION, BUILD, BUILD_DATE, BUILD_COMMIT
 from about_dialog import create_about
 
 from PySide6.QtGui import QAction, QIcon, QImage, QPixmap, QDesktopServices, QKeySequence, QFont, QFontDatabase, QFontMetrics, QRawFont, QCursor
@@ -252,7 +252,7 @@ class Browser(QMainWindow):
         with CatalogDatabase(STATE/'catalog.sqlite') as probe:
             if _read_intent(probe) is not None or list_archives(probe,pending_only=True):
                 raise RuntimeError('未結案資料夾操作，請先完成啟動復原')
-        super().__init__(); self.lock_manager=lock_manager or PrivacyLockManager(STATE/'privacy_lock.json'); self.setWindowTitle(f'{PRODUCT_NAME} V{VERSION}｜功能候選版'); self.resize(1400,850); self.setWindowIcon(QIcon(str(ASSETS/'app.ico'))); self.setWindowFlag(Qt.WindowType.FramelessWindowHint,True)
+        super().__init__(); self.lock_manager=lock_manager or PrivacyLockManager(STATE/'privacy_lock.json'); self.setWindowTitle(f'{PRODUCT_NAME} V{VERSION}｜Build {BUILD}'); self.resize(1400,850); self.setWindowIcon(QIcon(str(ASSETS/'app.ico'))); self.setWindowFlag(Qt.WindowType.FramelessWindowHint,True)
         STATE.mkdir(parents=True,exist_ok=True); self.db=CatalogDatabase(STATE/'catalog.sqlite'); self.engine=SafeFileEngine(STATE/'operations'); self.organizer=RecoverableOrganizer(self.engine); self.duplicates=DuplicateRecovery(self.engine); self.thumb_cache=ThumbnailCache(STATE/'thumbnails.sqlite', persistent=True); self.presets=NamingPresets(STATE/'naming_presets.json'); self.profiles=NamingProfiles(STATE/'naming_profiles.json'); self.pool=QThreadPool(self); self.pool.setMaxThreadCount(4); self.media_pool=QThreadPool(self); self.media_pool.setMaxThreadCount(3); self.media_epoch=0; self.viewer=None; self.results=SimpleQueue(); self.busy=False; self.generation=0; self.folder=Path.home(); self.paths=[]; self.hist=[]; self.hidx=-1; self.thumb_size=128; self.thumbs={}; self.pending=set(); self.filter_mode='all'; self.stage=None; self.collection=False;self.selection_epoch=0;self.video_thumb=VideoThumbnail(self); self.usb_cancel=None; self.usb_pool=QThreadPool(self); self.usb_pool.setMaxThreadCount(1)
         root=QWidget(); self.setCentralWidget(root); outer=QVBoxLayout(root); outer.setContentsMargins(6,6,6,6);outer.setSpacing(5)
         nav=QHBoxLayout(); outer.addLayout(nav)
@@ -302,7 +302,7 @@ class Browser(QMainWindow):
         self._menu_bar=QMenuBar(self.title_strip);self._menu_bar.setNativeMenuBar(False);self._menu_bar.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Expanding);header.addWidget(self._menu_bar)
         self.title_drag=QWidget(self.title_strip);header.addWidget(self.title_drag,1)
         brand_layout=QHBoxLayout(self.title_drag);brand_layout.setContentsMargins(6,0,6,0)
-        self.brand_title=QLabel(f'{PRODUCT_NAME} V{VERSION}');self.brand_title.setAlignment(Qt.AlignmentFlag.AlignCenter);self.brand_title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents);self.brand_title.setStyleSheet('color: #E8ECF0; font-size: 11px;');self.brand_title.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred);brand_layout.addWidget(self.brand_title)
+        self.brand_title=QLabel(f'{PRODUCT_NAME} V{VERSION} | {BUILD}');self.brand_title.setAlignment(Qt.AlignmentFlag.AlignCenter);self.brand_title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents);self.brand_title.setStyleSheet('color: #E8ECF0; font-size: 11px;');self.brand_title.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred);brand_layout.addWidget(self.brand_title)
         self.window_buttons=[]
         for symbol,tip,fn in (('minimize','最小化',self.showMinimized),('maximize','最大化／還原',self.toggle_maximized),('close','關閉',self.close)):
             b=QToolButton(self.title_strip);b.setIcon(QIcon(str(ASSETS/(symbol+'.svg'))));b.setIconSize(QSize(16,16));b.setToolTip(tip);b.setAccessibleName(tip);b.setFixedSize(32,30);b.clicked.connect(fn);header.addWidget(b);self.window_buttons.append(b)
@@ -1402,6 +1402,15 @@ class Browser(QMainWindow):
                 chosen=self.destination()
                 if chosen is not None:destination.setText(str(chosen))
             choose_dest.clicked.connect(pick_destination)
+        screenshot_route=QCheckBox('將辨識的截圖放到獨立資料夾');screenshot_route.setObjectName('archiveScreenshotRoute')
+        screenshot_folder=QLineEdit('SCREENSHOTS');screenshot_folder.setObjectName('archiveScreenshotFolder')
+        screenshot_name=QComboBox();screenshot_name.setObjectName('archiveScreenshotName')
+        screenshot_name.addItems(['沿用一般照片命名','截圖_2026-12-18_001.PNG（完整日期）','截圖_2026_001.PNG（僅年份）','保留原檔名'])
+        screenshot_overrides={}
+        if archive:
+            f.addRow(QLabel('截圖處理'))
+            f.addRow(screenshot_route);f.addRow('截圖資料夾',screenshot_folder);f.addRow('截圖命名',screenshot_name)
+            screenshot_hint=QLabel('只依明確截圖檔名或來源資料夾判斷；未辨識者照原規則。獨立流水號沿用起始值與位數；無日期使用 Unknown_Date。可雙擊右側分類修正前 50 組。');screenshot_hint.setWordWrap(True);f.addRow(screenshot_hint)
         template=QLineEdit();template.setObjectName('archiveTemplate');template.setPlaceholderText('空白使用原有命名規則；例如 %D_旅行_%N');f.addRow('檔名模板',template)
         hint=QLabel('* 原檔名｜%D 日期｜%N 流水號；模板先套用，再套用下方尋找取代、前後綴及進階規則。');hint.setWordWrap(True);f.addRow(hint)
         start=QSpinBox();start.setObjectName('archiveStart');start.setRange(0,999999999);start.setValue(1);f.addRow('起始流水號',start)
@@ -1412,15 +1421,6 @@ class Browser(QMainWindow):
         custom=QLineEdit('{YYYY}/{DATE}');f.addRow('自訂層級',custom);f.addRow(QLabel('欄位：{YYYY} {MM} {DD} {DATE} {YM} {TYPE} {EXT} {LOCATION} {CATEGORY}'))
         location=QLineEdit();location.setPlaceholderText('選填，例如：竹北；不自動定位');f.addRow('地點',location)
         category=QLineEdit();category.setPlaceholderText('選填，例如：旅行');f.addRow('分類',category)
-        screenshot_route=QCheckBox('將辨識的截圖放到獨立資料夾');screenshot_route.setObjectName('archiveScreenshotRoute')
-        screenshot_folder=QLineEdit('SCREENSHOTS');screenshot_folder.setObjectName('archiveScreenshotFolder')
-        screenshot_name=QComboBox();screenshot_name.setObjectName('archiveScreenshotName')
-        screenshot_name.addItems(['沿用一般照片命名','截圖_2026-12-18_001.PNG（完整日期）','截圖_2026_001.PNG（僅年份）','保留原檔名'])
-        screenshot_overrides={}
-        if archive:
-            f.addRow(QLabel('截圖處理'))
-            f.addRow(screenshot_route);f.addRow('截圖資料夾',screenshot_folder);f.addRow('截圖命名',screenshot_name)
-            screenshot_hint=QLabel('只依明確截圖檔名或來源資料夾判斷；未辨識者照原規則。獨立流水號沿用起始值與位數；無日期使用 Unknown_Date。可雙擊右側分類修正前 50 組。');screenshot_hint.setWordWrap(True);f.addRow(screenshot_hint)
         override=QLineEdit();override.setObjectName('archiveDate');override.setPlaceholderText('YYYY-MM-DD（選填，僅影響名稱）');f.addRow('指定日期',override)
         move=QCheckBox('移動原檔（不保留原位置，可復原）');move.setVisible(allow_move);f.addRow(move)
         advanced=[];rule_btn=QPushButton('進階規則鏈（0）');f.addRow(rule_btn)
@@ -2071,7 +2071,12 @@ def main():
             assert about.findChild(QLabel,'aboutVersion').text()=='V'+app.applicationVersion()
             assert about.findChild(QLabel,'aboutBuild').text()=='Build '+BUILD
             assert about.findChild(QLabel,'aboutDate').text()=='建置日期：'+BUILD_DATE
-            if os.environ.get('GITHUB_ACTIONS'): assert BUILD!='開發版' and BUILD_DATE!='尚未建置'
+            assert about.findChild(QLabel,'aboutCommit').text()=='Commit '+BUILD_COMMIT
+            assert BUILD in w.windowTitle() and BUILD in w.brand_title.text()
+            if os.environ.get('GITHUB_ACTIONS'):
+                assert BUILD_COMMIT==os.environ['GITHUB_SHA']
+                assert BUILD==f"B{os.environ['GITHUB_RUN_NUMBER']}.{os.environ['GITHUB_RUN_ATTEMPT']}"
+                assert BUILD_DATE!='尚未建置'
             assert about.grab().save(str(Path(os.environ.get('PM_QA_OUTPUT',d))/'about.png'))
             about.accept()
             print('PRISMORA brand/logo/Beta/About smoke PASS')
@@ -2112,6 +2117,10 @@ def main():
             verify_external_editor(w,app,d)
             from workflow_gui_qa import verify_workflow, verify_native_capture, verify_archive_dialog
             verify_archive_dialog(w,app,d)
+            if os.environ.get('PM_QA_OUTPUT'):
+                import json
+                evidence={'build': BUILD, 'commit': BUILD_COMMIT, 'build_date': BUILD_DATE, 'frozen': bool(getattr(sys,'frozen',False)), 'archive_gui': 'PASS'}
+                (Path(os.environ['PM_QA_OUTPUT'])/'build_identity.json').write_text(json.dumps(evidence),encoding='utf-8')
             verify_workflow(w,app,d)
             if os.name=='nt':verify_native_capture(w,app,d,Path(os.environ.get('PM_QA_OUTPUT',d)))
             p=Path(d)/'preview.jpg';Image.new('RGB',(80,60),'red').save(p)
