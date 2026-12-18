@@ -28,10 +28,10 @@ class BatchRenameDialog(QDialog):
         self.table.setRowCount(min(50,len(self.paths)));valid=bool(self.paths)
         for i,p in enumerate(self.paths[:50]):
             try:
-                # A placeholder is explicitly marked; final approval uses the actual capture date.
+                # Final approval uses the capture date or the explicit unknown-date marker.
                 stem=render_stem(p,template,start+i,digits,date,preview_capture=capture and use_date)
                 name=stem+p.suffix
             except ValueError as e:name=str(e);valid=False
             for j,text in enumerate((p.name,name)):self.table.setItem(i,j,QTableWidgetItem(text))
-        self.note.setText('將在背景讀取拍攝日期；未知日期會停止，不猜填。' if capture and use_date else '一般改名不讀取照片內容。')
+        self.note.setText('將在背景讀取拍攝日期；缺少或無效日期以 Unknown_Date 命名，繼續處理，不猜填。' if capture and use_date else '一般改名不讀取照片內容。')
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(valid)

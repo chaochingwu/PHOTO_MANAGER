@@ -11,12 +11,13 @@ from types import SimpleNamespace, ModuleType
 from unittest.mock import patch
 
 
-def load_rename_method():
+def load_rename_method(read_metadata=None):
     source = Path(__file__).with_name("main.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     browser = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Browser")
     method = next(n for n in browser.body if isinstance(n, ast.FunctionDef) and n.name == "rename_batch")
-    namespace = {"QDialog": SimpleNamespace(DialogCode=SimpleNamespace(Accepted=1))}
+    namespace = {"QDialog": SimpleNamespace(DialogCode=SimpleNamespace(Accepted=1)),
+                 "read_metadata": read_metadata}
     exec(compile(ast.Module(body=[method], type_ignores=[]), "main.py", "exec"), namespace)
     return namespace["rename_batch"]
 
@@ -77,6 +78,27 @@ class RenameDialogOrderingTests(unittest.TestCase):
 
     def test_empty_selection_does_not_close_viewer(self):
         self.assertEqual(self.run_case(), ["error"])
+
+    def test_actual_rename_handler_mixed_capture_dates(self):
+        from batch_rename_rules import stems_for
+        a, b, c = (Path(n) for n in ("a.jpg", "b.png", "c.jpg"))
+        calls = []
+        def metadata(p):
+            calls.append(p)
+            return SimpleNamespace(capture_date={a:"2024:02:29 12:34:56",
+                                                   b:"Unknown_Date",c:"2024-03-01"}[p])
+        out = []
+        browser = SimpleNamespace(busy=False,selected=lambda:[c,b,a],close_viewer=lambda:None,
+                                  error=lambda m:self.fail(m),
+                                  _rename_work=lambda fn,after,msg:after(fn()),
+                                  apply_rename=lambda paths,names:out.append((paths,names)))
+        gui=ModuleType("batch_rename_dialog")
+        gui.BatchRenameDialog=lambda parent,paths:SimpleNamespace(exec=lambda:1,
+            options=lambda:("%D_%N",1,3,"",True))
+        with patch.dict(sys.modules, {"batch_rename_dialog":gui}):
+            load_rename_method(metadata)(browser)
+        self.assertEqual(calls,[a,b,c])
+        self.assertEqual(out,[([a,b,c],["2024-02-29_001","Unknown_Date_002","2024-03-01_003"])])
 
 
 if __name__ == "__main__":

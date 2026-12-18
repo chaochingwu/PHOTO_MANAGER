@@ -1243,9 +1243,7 @@ class Browser(QMainWindow):
         template,start,digits,date,capture=dialog.options()
         def names():
             def capture_date(p):
-                value=read_metadata(p).capture_date
-                if not value or value=='Unknown_Date':raise ValueError('無拍攝日期：'+p.name)
-                return value[:10].replace(':','-')
+                return read_metadata(p).capture_date
             return stems_for(paths,template,start,digits,date,date_reader=capture_date if capture else None)
         self._rename_work(names,lambda stems:self.apply_rename(paths,stems),'準備命名規則…')
     def _rename_work(self, fn, after, message, control=None, failed=None):
