@@ -19,7 +19,7 @@ from build_info import PRODUCT_NAME, VERSION, BUILD, BUILD_DATE, BUILD_COMMIT
 from about_dialog import create_about
 
 from PySide6.QtGui import QAction, QIcon, QImage, QPixmap, QDesktopServices, QKeySequence, QFont, QFontDatabase, QFontMetrics, QRawFont, QCursor
-from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QSplitter,QFileSystemModel,QTreeView,QListWidget,QListWidgetItem,QLabel,QVBoxLayout,QHBoxLayout,QLineEdit,QToolBar,QSlider,QFileDialog,QMessageBox,QInputDialog,QDialog,QDialogButtonBox,QTableWidget,QTableWidgetItem,QAbstractItemView,QMenu,QMenuBar,QFormLayout,QCheckBox,QPushButton,QPlainTextEdit,QScrollArea,QComboBox,QSpinBox,QStackedWidget,QTabWidget,QStyle,QToolButton,QFrame,QSizeGrip,QSizePolicy,QProgressBar)
+from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QSplitter,QFileSystemModel,QTreeView,QListWidget,QListWidgetItem,QLabel,QVBoxLayout,QHBoxLayout,QLineEdit,QToolBar,QSlider,QFileDialog,QMessageBox,QInputDialog,QDialog,QDialogButtonBox,QTableWidget,QTableWidgetItem,QAbstractItemView,QMenu,QMenuBar,QFormLayout,QCheckBox,QPushButton,QPlainTextEdit,QScrollArea,QComboBox,QSpinBox,QStackedWidget,QTabWidget,QStyle,QToolButton,QFrame,QSizeGrip,QSizePolicy,QProgressBar,QWidgetAction)
 from PIL import Image, ImageOps
 try:
     from pillow_heif import register_heif_opener
@@ -796,16 +796,35 @@ class Browser(QMainWindow):
                 self.count.setText('掃描未完成');self.error(e)
         self.work(scan,finish,failed)
     def rebuild_extensions(self):
-        self.extension_menu.clear();exts=sorted({p.suffix.lower() for p in self.paths});self.ext_filter=None
+        self.extension_menu.clear()
+        self.extension_actions=[]
+        def add_check(label):
+            action=QWidgetAction(self.extension_menu)
+            check=QCheckBox(label,self.extension_menu)
+            check.setChecked(True)
+            action.setDefaultWidget(check)
+            self.extension_menu.addAction(action)
+            return check
+        self.extension_all=add_check('全選')
+        self.extension_menu.addSeparator()
+        for ext in sorted(MEDIA):
+            check=add_check(ext.upper())
+            self.extension_actions.append((ext,check))
+            check.toggled.connect(self.update_extensions)
         def toggle_all(on):
-            for a in self.extension_actions:a.setChecked(on)
+            for _,check in self.extension_actions:
+                old=check.blockSignals(True)
+                check.setChecked(on)
+                check.blockSignals(old)
             self.update_extensions()
-        self.extension_menu.addAction('全選',lambda:toggle_all(True));self.extension_menu.addAction('取消全選',lambda:toggle_all(False));self.extension_menu.addSeparator();self.extension_actions=[]
-        for ext in exts:
-            a=self.extension_menu.addAction(ext.upper() or '無副檔名');a.setData(ext);a.setCheckable(True);a.setChecked(ext in MEDIA);a.triggered.connect(self.update_extensions);self.extension_actions.append(a)
-        self.ext_filter={a.data() for a in self.extension_actions if a.isChecked()}
+        self.extension_all.toggled.connect(toggle_all)
+        self.ext_filter=set(MEDIA)
     def update_extensions(self,*_):
-        self.ext_filter={a.data() for a in self.extension_actions if a.isChecked()};self.populate()
+        self.ext_filter={ext for ext,check in self.extension_actions if check.isChecked()}
+        old=self.extension_all.blockSignals(True)
+        self.extension_all.setChecked(self.ext_filter==MEDIA)
+        self.extension_all.blockSignals(old)
+        self.populate()
     def _refresh_deleted_paths(self,paths):
         removed={str(p) for p in paths}
         if not removed:return
