@@ -104,20 +104,45 @@ def scan_import_sources(
     return result
 
 
-def recycle_files(paths, trash, *, cancel=None, progress=None):
+def removal_ranges(keys, removed):
+    """Return descending contiguous row ranges (first, count) for a Qt model."""
+    ranges = []
+    for row, key in enumerate(keys):
+        if key not in removed:
+            continue
+        if ranges and ranges[-1][0] + ranges[-1][1] == row:
+            first, count = ranges[-1]
+            ranges[-1] = (first, count + 1)
+        else:
+            ranges.append((row, 1))
+    return list(reversed(ranges))
+
+
+def recycle_files(paths, trash, *, cancel=None, progress=None, preflight_progress=None):
     """Recycle only; keep partial results, stop if source directory identity changes.
 
     cancel: threading.Event (optional); progress: callback(completed, total, path).
+    preflight_progress: optional callback(checked, total, path), before mutation.
     All filesystem operations run in the caller's worker, never touch UI widgets.
     """
     import logging
+    import time
 
+    started = time.perf_counter()
+    unique = list(dict.fromkeys(paths))
     checked = []
     parents = {}
     identities = {}
-    for raw in dict.fromkeys(paths):
+    def cancelled_before_change():
+        return [], [(Path(raw), "已取消，尚未移除任何檔案") for raw in unique]
+
+    for raw in unique:
         if cancel is not None and cancel.is_set():
-            return [], [(Path(raw), "已取消，尚未移除任何檔案")]
+            return cancelled_before_change()
+        if preflight_progress is not None:
+            preflight_progress(len(checked), len(unique), Path(raw))
+        if cancel is not None and cancel.is_set():
+            return cancelled_before_change()
         p = reject_links(raw)
         if in_recovery(p) or not p.is_file():
             raise ValueError(f"無效檔案：{p}")
@@ -126,6 +151,14 @@ def recycle_files(paths, trash, *, cancel=None, progress=None):
             parents[p.parent] = (st.st_dev, st.st_ino)
         identities[p] = file_identity(p)
         checked.append(p)
+    if cancel is not None and cancel.is_set():
+        return cancelled_before_change()
+    if preflight_progress is not None:
+        preflight_progress(len(checked), len(unique), None)
+    if cancel is not None and cancel.is_set():
+        return cancelled_before_change()
+    preflight_seconds = time.perf_counter() - started
+    logging.info("Recycle preflight: %d files in %.3fs", len(checked), preflight_seconds)
     done = []
     errors = []
 
@@ -186,7 +219,12 @@ def recycle_files(paths, trash, *, cancel=None, progress=None):
             done.append(p)
         except Exception as e:
             errors.append((p, str(e)))
-            logging.warning("Recycle failed: %s: %s", p, e)
+            logging.warning("Recycle failed: %s: %s (%s, winerror=%s, errno=%s)",
+                            p, e, type(e).__name__, getattr(e, "winerror", None),
+                            getattr(e, "errno", None))
     if progress is not None:
         progress(len(done) + len(errors), len(checked), None)
+    logging.info("Recycle execution: accounted=%d/%d, successful=%d, errors=%d, elapsed=%.3fs",
+                 len(done) + len(errors), len(checked), len(done), len(errors),
+                 time.perf_counter() - started - preflight_seconds)
     return done, errors

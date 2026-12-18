@@ -11,7 +11,7 @@ from inplace_rename import plan_names, execute as execute_rename
 from beta10_integration import Integration
 from external_editor import EditorRegistry, executable, copy_for_editor, launch_copy, FORMATS as EDITOR_FORMATS
 from privacy_lock import PrivacyLockManager, PrivacyController, NonBypassableLockDialog
-from library_scan import scan_files,recycle_files,scan_import_sources
+from library_scan import scan_files,recycle_files,scan_import_sources,removal_ranges
 from folder_actions import checked_folder, create_child, folder_contents, plan_folder_copy, execute_folder_copy
 from ui_theme import stylesheet,ASSETS
 from dialog_chrome import install_dialog_chrome
@@ -809,6 +809,8 @@ class Browser(QMainWindow):
     def _refresh_deleted_paths(self,paths):
         removed={str(p) for p in paths}
         if not removed:return
+        import time
+        started=time.perf_counter()
         self.selection_epoch+=1
         self.paths=[p for p in self.paths if str(p) not in removed]
         for key in removed:
@@ -816,15 +818,22 @@ class Browser(QMainWindow):
         old_block=self.gallery.blockSignals(True);self.gallery.setUpdatesEnabled(False)
         try:
             current=self.gallery.currentRow()
-            for i in range(self.gallery.count()-1,-1,-1):
-                item=self.gallery.item(i)
-                if item.data(Qt.ItemDataRole.UserRole) in removed:self.gallery.takeItem(i)
+            # Remove contiguous ranges once instead of one model mutation per row.
+            # Qt updates persistent thumbnail indexes as each range is removed.
+            model=self.gallery.model()
+            ranges=removal_ranges((self.gallery.item(i).data(Qt.ItemDataRole.UserRole)
+                                   for i in range(self.gallery.count())),removed)
+            for first,count in ranges:
+                if not model.removeRows(first,count):
+                    # QListWidget's known single-item fallback; never rescan disk.
+                    for i in range(first+count-1,first-1,-1):self.gallery.takeItem(i)
             if self.gallery.count() and not self.gallery.selectedItems():
                 self.gallery.setCurrentRow(max(0,min(current,self.gallery.count()-1)))
         finally:
             self.gallery.setUpdatesEnabled(True);self.gallery.blockSignals(old_block)
         # Refresh the one selected preview only, never rescan the folder.
         self.refresh_details(clear_metadata=True);self.selection_changed()
+        logging.info('Recycle UI refresh: %d paths, %d row ranges, %.3fs',len(removed),len(ranges),time.perf_counter()-started)
     def delete_selected(self):
         if self.tree.hasFocus():
             idx=self.tree.currentIndex()
@@ -851,21 +860,25 @@ class Browser(QMainWindow):
         # Do not recycle while our own decoders are holding the selected files.
         # Wait in the operation worker, not in the GUI event loop; no AV bypass.
         def recycle_when_idle():
+            import time
+            started=time.perf_counter()
             logging.info('Recycle requested: %d files; waiting for active media readers',len(paths))
             if not self.media_pool.waitForDone(15000):raise OSError('影像讀取尚未停止，未移除任何檔案；請稍後重試。')
+            logging.info('Recycle media wait: %.3fs',time.perf_counter()-started)
             if cancel.is_set():return [],[(p,'已取消，未處理') for p in paths]
-            result=recycle_files(paths,trash,cancel=cancel,progress=update)
+            result=recycle_files(paths,trash,cancel=cancel,progress=update,preflight_progress=preflight)
             logging.info('Recycle completed: %d success, %d errors',len(result[0]),len(result[1]))
             return result
         def finished(result):
             moved,errors=result
             self._refresh_deleted_paths(moved)
             if not moved:self.selection_changed()
-            self.statusBar().showMessage(f'已移至回收筒：{len(moved)}；失敗：{len(errors)}',8000)
+            self.statusBar().showMessage(f'已移至回收筒：{len(moved)}；未成功（含取消）：{len(errors)}',8000)
             if errors:self.error('\n'.join(f'{p}: {e}' for p,e in errors[:20]))
         cancel=threading.Event()
-        progress=[(0,len(paths),None)]
-        def update(n,total,path):progress[0]=(n,total,path)
+        progress=[('等待影像讀取停止',0,0,None)]
+        def preflight(n,total,path):progress[0]=('檢查檔案身分',n,total,path)
+        def update(n,total,path):progress[0]=('正在移至資源回收筒',n,total,path)
         self._rename_work(recycle_when_idle,finished,'正在移至資源回收筒…',control=(cancel,progress),failed=self.selection_changed)
     def go(self,d):
         i=self.hidx+d

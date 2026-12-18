@@ -82,12 +82,40 @@ def _verify_delete(w,app,d,module):
         w.paths=[keeper,candidate];w.populate();w.selection_timer.stop()
         assert w.gallery.count()==2
         assert len(errors)==1,errors
-        # Actual Windows native recycle test with generated file only.
+        # Reproduce the reported 2,425-row GUI cleanup without touching disk.
+        # Two ranges, and a retained middle row, test persistent icon indexes.
+        rows=[root/f'bulk-{i:05}.jpg' for i in range(2430)]
+        removed=rows[1:1501]+rows[1502:2427]
+        removed_set=set(removed)
+        remaining=[p for p in rows if p not in removed_set]
+        assert len(removed)==2425
+        w.paths=rows;w.thumbs={str(remaining[1]):icon};w.populate();w.selection_timer.stop()
+        emitted=[];model=w.gallery.model()
+        def record(parent,first,last):emitted.append((first,last))
+        model.rowsRemoved.connect(record)
+        started=time.perf_counter()
+        try:w._refresh_deleted_paths(removed)
+        finally:model.rowsRemoved.disconnect(record)
+        assert len(emitted)==2, ('Expected two contiguous model removals',len(emitted))
+        assert w.paths==remaining and w.gallery.count()==len(remaining)
+        assert [w.gallery.item(i).data(Qt.ItemDataRole.UserRole) for i in range(w.gallery.count())]==list(map(str,remaining))
+        retained=str(remaining[1]);assert w.thumbs[retained].cacheKey()==icon.cacheKey()
+        assert w.gallery.thumbnail_refs[retained].isValid()
+        assert w.gallery.item(w.gallery.thumbnail_refs[retained].row()).data(Qt.ItemDataRole.UserRole)==retained
+        print(f'GUI 2425-row cleanup: {time.perf_counter()-started:.3f}s, two model mutations PASS',flush=True)
+        # Three successive native calls in the same GUI session. Generated JPEGs only.
         if os.name=='nt':
             from recycle_backend import recycle_only
-            p=root/'native-recycle-test.jpg';p.write_bytes(b'synthetic')
-            w.paths=[p];w.populate();w.selection_timer.stop();w._delete_paths([p],recycle_only);wait()
-            assert not p.exists() and not w.paths and len(errors)==1,errors
+            from PIL import Image
+            originals=[root/f'native-recycle-{i}.jpg' for i in range(3)]
+            for p in originals:Image.new('RGB',(32,32),(10,20,30)).save(p)
+            w.paths=originals;w.thumbs={};w.populate();w.selection_timer.stop()
+            for i,p in enumerate(originals):
+                w.queue_thumbs()
+                w._delete_paths([p],recycle_only);wait()
+                assert not p.exists() and w.paths==originals[i+1:],errors
+                assert all(q.is_file() for q in originals[i+1:])
+                assert w.gallery.count()==len(originals)-i-1 and len(errors)==1,errors
     if timer_was_active:w.timer.start()
     assert w.timer.isActive()==timer_was_active,'Delete fixture did not restore media timer'
     print('R14 delete QA: single/last/failure, cache, no rescan, GUI event loop; native recycle on Windows PASS',flush=True)
