@@ -1230,8 +1230,12 @@ class Browser(QMainWindow):
         stem,ok=QInputDialog.getText(self,'重新命名','新檔名（保留副檔名）',text=paths[0].stem)
         if ok:self.apply_rename(paths,[stem])
     def rename_batch(self):
+        if self.busy:return self.error('請等待目前作業完成')
         paths=sorted(self.selected(),key=lambda p:str(p).casefold())
         if not paths:return self.error('請先選取檔案')
+        # Close the modeless viewer before opening the modal rename dialog.
+        # Capture selection first; closing a viewer must not change the rename plan.
+        self.close_viewer()
         from batch_rename_dialog import BatchRenameDialog
         from batch_rename_rules import stems_for
         dialog=BatchRenameDialog(self,paths)
