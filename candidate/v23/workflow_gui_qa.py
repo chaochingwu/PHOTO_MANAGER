@@ -50,9 +50,9 @@ def verify_thumbnail_shortcuts(w, app):
 def verify_archive_dialog(w, app, directory):
     """Drive the actual combined dialog, using synthetic paths only; no file mutation."""
     from PySide6.QtCore import QTimer
-    from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLineEdit, QComboBox, QSpinBox, QTableWidget
+    from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLineEdit, QComboBox, QSpinBox, QTableWidget, QCheckBox
     root=Path(directory)/'archive-dialog-qa';root.mkdir();dst=root/'library';dst.mkdir()
-    p=root/'IMG_0001.jpg';p.write_bytes(b'photo');errors=[]
+    p=root/'IMG_0001.jpg';p.write_bytes(b'photo');shot=root/'Screenshot_2026-12-18.PNG';shot.write_bytes(b'shot');errors=[]
     def drive():
         d=app.activeModalWidget()
         try:
@@ -65,18 +65,27 @@ def verify_archive_dialog(w, app, directory):
             d.findChild(QSpinBox,'archiveDigits').setValue(4)
             d.findChild(QComboBox,'archiveLayout').setCurrentIndex(3)
             assert d.findChild(QTableWidget,'archiveLivePreview').item(0,1).text().replace('\\','/')=='2025/08/2025-08-16_旅行_0009.jpg'
+            route=d.findChild(QCheckBox,'archiveScreenshotRoute');assert not route.isChecked()
+            names=d.findChild(QComboBox,'archiveScreenshotName');assert names.currentIndex()==0
+            route.setChecked(True);names.setCurrentIndex(1)
+            live=d.findChild(QTableWidget,'archiveLivePreview')
+            assert live.item(1,1).text().replace('\\','/')=='SCREENSHOTS/2025/08/截圖_2025-08-16_0009.PNG'
+            names.setCurrentIndex(2)
+            assert live.item(1,1).text().replace('\\','/')=='SCREENSHOTS/2025/08/截圖_2025_0009.PNG'
+            assert '截圖' in live.item(1,2).text()
             op.setCurrentIndex(1)
             d.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).click()
         except BaseException as exc:
             errors.append(exc)
             if isinstance(d,QDialog):d.reject()
     QTimer.singleShot(100,drive)
-    result=w.naming_dialog(True,archive_paths=(p,))
+    result=w.naming_dialog(True,archive_paths=(p,shot))
     assert not errors,errors
     assert result is not None
     target,move,namer=result
     assert target==dst and move and namer(p,0,None).replace('\\','/')=='2025/08/2025-08-16_旅行_0009.jpg'
-    assert p.read_bytes()==b'photo' and not list(dst.iterdir())
+    assert namer(shot,1,None).replace('\\','/')=='SCREENSHOTS/2025/08/截圖_2025_0009.PNG'
+    assert p.read_bytes()==b'photo' and shot.read_bytes()==b'shot' and not list(dst.iterdir())
     print('GUI combined archive dialog: actual controls, preview, safe mode and plan only PASS',flush=True)
 
 

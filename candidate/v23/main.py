@@ -42,7 +42,8 @@ from metadata_display import pages
 from video_thumbnail import VideoThumbnail
 from naming import NamingPresets
 from rule_editor import RuleEditor
-from naming_profiles import NamingProfiles, profile_namer, validate_profile
+from naming_profiles import NamingProfiles, profile_namer, archive_namer, validate_profile
+from screenshot_archive import IMAGE_EXTS
 from thumbnail_cache import ThumbnailCache
 from duplicate_recovery import DuplicateRecovery, reconcile_duplicate_metadata
 from organize import RecoverableOrganizer, preview_organize, in_recovery, select_organize_formats
@@ -1411,6 +1412,15 @@ class Browser(QMainWindow):
         custom=QLineEdit('{YYYY}/{DATE}');f.addRow('自訂層級',custom);f.addRow(QLabel('欄位：{YYYY} {MM} {DD} {DATE} {YM} {TYPE} {EXT} {LOCATION} {CATEGORY}'))
         location=QLineEdit();location.setPlaceholderText('選填，例如：竹北；不自動定位');f.addRow('地點',location)
         category=QLineEdit();category.setPlaceholderText('選填，例如：旅行');f.addRow('分類',category)
+        screenshot_route=QCheckBox('將辨識的截圖放到獨立資料夾');screenshot_route.setObjectName('archiveScreenshotRoute')
+        screenshot_folder=QLineEdit('SCREENSHOTS');screenshot_folder.setObjectName('archiveScreenshotFolder')
+        screenshot_name=QComboBox();screenshot_name.setObjectName('archiveScreenshotName')
+        screenshot_name.addItems(['沿用一般照片命名','截圖_2026-12-18_001.PNG（完整日期）','截圖_2026_001.PNG（僅年份）','保留原檔名'])
+        screenshot_overrides={}
+        if archive:
+            f.addRow(QLabel('截圖處理'))
+            f.addRow(screenshot_route);f.addRow('截圖資料夾',screenshot_folder);f.addRow('截圖命名',screenshot_name)
+            screenshot_hint=QLabel('只依明確截圖檔名或來源資料夾判斷；未辨識者照原規則。獨立流水號沿用起始值與位數；無日期使用 Unknown_Date。可雙擊右側分類修正前 50 組。');screenshot_hint.setWordWrap(True);f.addRow(screenshot_hint)
         override=QLineEdit();override.setObjectName('archiveDate');override.setPlaceholderText('YYYY-MM-DD（選填，僅影響名稱）');f.addRow('指定日期',override)
         move=QCheckBox('移動原檔（不保留原位置，可復原）');move.setVisible(allow_move);f.addRow(move)
         advanced=[];rule_btn=QPushButton('進階規則鏈（0）');f.addRow(rule_btn)
@@ -1418,31 +1428,46 @@ class Browser(QMainWindow):
         live=None
         if archive:
             pane=QVBoxLayout();row.addLayout(pane,4);heading=QLabel('即時預覽（前 50 個媒體群組；日期為示例，下一步讀取實際日期及檢查全部衝突）');heading.setWordWrap(True);pane.addWidget(heading)
-            live=QTableWidget(0,2);live.setObjectName('archiveLivePreview');live.setHorizontalHeaderLabels(['原始檔名','目的相對路徑']);live.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);live.horizontalHeader().setStretchLastSection(True);pane.addWidget(live,1)
+            live=QTableWidget(0,3);live.setObjectName('archiveLivePreview');live.setHorizontalHeaderLabels(['原始檔名','目的相對路徑','截圖分類']);live.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);live.horizontalHeader().setStretchLastSection(True);pane.addWidget(live,1)
             from takeout import media_groups
             from itertools import islice
             examples=tuple(islice(media_groups(archive_paths),50))
+            example_paths=tuple(path for group in examples for path in group)
+            live_paths=[]
+            def toggle_screenshot(row,_column):
+                if _column!=2 or not (screenshot_route.isChecked() or screenshot_name.currentIndex()):return
+                if not 0<=row<len(live_paths):return
+                path=live_paths[row]
+                if path.suffix.casefold() not in IMAGE_EXTS:return
+                try:n=archive_namer(current(),example_paths,screenshot_overrides)
+                except Exception:return
+                screenshot_overrides[path]=not bool(n.classification(path));refresh()
+            live.cellDoubleClicked.connect(toggle_screenshot)
         def current():
-            return dict(zip(('prefix','suffix','old','replacement'),[w.text() for w in fields]))|{'dated':date.isChecked(),'regex':regex.isChecked(),'sequence':seq.isChecked(),'layout':layout.currentIndex(),'custom':custom.text(),'date_override':override.text().strip(),'location':location.text().strip(),'category':category.text().strip(),'rules':advanced[:],'template':template.text(),'start':start.value(),'digits':digits.value()}
+            return dict(zip(('prefix','suffix','old','replacement'),[w.text() for w in fields]))|{'dated':date.isChecked(),'regex':regex.isChecked(),'sequence':seq.isChecked(),'layout':layout.currentIndex(),'custom':custom.text(),'date_override':override.text().strip(),'location':location.text().strip(),'category':category.text().strip(),'rules':advanced[:],'template':template.text(),'start':start.value(),'digits':digits.value(),'screenshot_folder_enabled':archive and screenshot_route.isChecked(),'screenshot_folder':screenshot_folder.text(),'screenshot_name_mode':screenshot_name.currentIndex() if archive else 0}
         def refresh(*_):
             custom.setEnabled(layout.currentIndex()==4)
-            start.setEnabled('%N' in template.text());digits.setEnabled('%N' in template.text())
+            number_enabled='%N' in template.text() or (archive and screenshot_name.currentIndex() in (1,2))
+            start.setEnabled(number_enabled);digits.setEnabled(number_enabled)
+            screenshot_folder.setEnabled(screenshot_route.isChecked())
             try:
-                namer=profile_namer(current());known=namer(sample,0,'2024:02:29 12:00:00')
+                namer=archive_namer(current(),example_paths,screenshot_overrides) if archive else profile_namer(current());known=namer(sample,0,'2024:02:29 12:00:00')
                 try:unknown=namer(sample,0,None)
                 except ValueError:unknown='未取得拍攝日期時停止，請指定日期'
                 preview.setText('有日期：'+known+'\n未知日期：'+unknown)
                 if live is not None:
-                    rows=[]
+                    rows=[];live_paths.clear()
                     for i,group in enumerate(examples):
                         rel=Path(namer(group[0],i,'2024:02:29 12:00:00'))
-                        for path in group:rows.append((path.name,str(rel if path==group[0] else rel.with_suffix(path.suffix))))
+                        for path in group:
+                            live_paths.append(path)
+                            rows.append((path.name,str(rel if path==group[0] else rel.with_suffix(path.suffix)),namer.classification(path) or '一般媒體'))
                     live.setRowCount(len(rows))
                     for i,values in enumerate(rows):
                         for j,value in enumerate(values):live.setItem(i,j,QTableWidgetItem(value))
             except Exception as e:
                 preview.setText('規則錯誤：'+str(e))
-                if live is not None:live.setRowCount(0)
+                if live is not None:live_paths.clear();live.setRowCount(0)
         def edit_rules():
             dlg=RuleEditor(d,self.presets,advanced,sample)
             if dlg.exec()==QDialog.DialogCode.Accepted:advanced[:]=dlg.rules;rule_btn.setText(f'進階規則鏈（{len(advanced)}）');refresh()
@@ -1451,6 +1476,8 @@ class Browser(QMainWindow):
             p=validate_profile(p)
             for k,w in zip(('prefix','suffix','old','replacement'),fields):w.setText(p[k])
             template.setText(p['template']);start.setValue(p['start']);digits.setValue(p['digits']);operation.setCurrentIndex(0)
+            if archive:
+                screenshot_overrides.clear();screenshot_route.setChecked(p['screenshot_folder_enabled']);screenshot_folder.setText(p['screenshot_folder']);screenshot_name.setCurrentIndex(p['screenshot_name_mode'])
             date.setChecked(p['dated']);regex.setChecked(p['regex']);seq.setChecked(p['sequence']);layout.setCurrentIndex(p['layout']);custom.setText(p['custom']);override.setText(p['date_override']);location.setText(p['location']);category.setText(p['category']);advanced[:]=p['rules'];rule_btn.setText(f'進階規則鏈（{len(advanced)}）');move.setChecked(False);refresh()
         def choose(title):
             data=self.profiles.load()
@@ -1477,11 +1504,12 @@ class Browser(QMainWindow):
         bar=QHBoxLayout()
         for label,fn in [('儲存完整範本',save_profile),('載入完整範本',load_profile),('刪除範本',delete_profile)]:
             btn=QPushButton(label);btn.clicked.connect(fn);bar.addWidget(btn)
-        f.addRow(bar);f.addRow(QLabel('範本保存命名、資料夾、地點、分類及指定日期；移除來源選項不保存，載入時一律取消。'))
+        f.addRow(bar);f.addRow(QLabel('範本保存命名、資料夾、地點、分類、指定日期及截圖設定；移除來源選項不保存，載入時一律取消。'))
         for w in fields+[custom,override,location,category,template]:w.textChanged.connect(refresh)
         start.valueChanged.connect(refresh);digits.valueChanged.connect(refresh)
         for w in [date,regex,seq]:w.toggled.connect(refresh)
-        layout.currentIndexChanged.connect(refresh);refresh()
+        layout.currentIndexChanged.connect(refresh)
+        screenshot_route.toggled.connect(refresh);screenshot_folder.textChanged.connect(refresh);screenshot_name.currentIndexChanged.connect(refresh);refresh()
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
         def accept_checked():
             try:
@@ -1500,7 +1528,7 @@ class Browser(QMainWindow):
         if smoke:
             apply({'prefix':'Smoke_','suffix':'','old':'','replacement':'','dated':True,'regex':False,'sequence':False,'layout':4,'custom':'{LOCATION}/{CATEGORY}/{YYYY}','location':'Family','category':'Trip','date_override':'2024-02-29','rules':[]});assert 'Family' in preview.text() and 'Smoke_' in preview.text();assert not move.isChecked();return profile_namer(current())
         if d.exec()!=QDialog.DialogCode.Accepted:return None
-        if archive:return Path(destination.text()),operation.currentIndex()==1,profile_namer(current())
+        if archive:return Path(destination.text()),operation.currentIndex()==1,archive_namer(current(),archive_paths,screenshot_overrides)
         self.remove_source=allow_move and move.isChecked();return profile_namer(current())
     def preview(self,headers,rows,title,notice=None,*,media_paths=None):
         if media_paths is not None and len(media_paths)!=len(rows):raise ValueError("預覽媒體與資料列不符")
@@ -1575,7 +1603,7 @@ class Browser(QMainWindow):
                 if cleanup:cleanup()
                 return
             plan,matched=value
-            if confirm_preview and not self.preview(['來源','目的','警告'],[(a.source,matched.get(a.source,a.dest),'相同內容，略過' if a.source in matched else a.warning) for a in plan],('複製並歸檔預覽' if archive else '匯入／整理預覽'), 'JPEG 副本補寫缺失日期及 GPS；保留既有 EXIF，非 JPEG 原樣複製。來源不變。' if restore_metadata else ('可選取前 1,000 筆暫存媒體預覽；同名不同內容續號保留，不修改手機。' if usb else ('依預覽新檔名複製至照片庫，原始檔名與路徑保留；同名異內容另編號，不覆寫。' if archive else None)),**({'media_paths':[a.source for a in plan]} if usb else {})):
+            if confirm_preview and not self.preview(['來源','目的','警告／分類' if archive else '警告'],[(a.source,matched.get(a.source,a.dest),'相同內容，略過' if a.source in matched else ('；'.join(filter(None,(a.warning,namer.classification(a.source) or '一般媒體'))) if archive and hasattr(namer,'classification') else a.warning)) for a in plan],('複製並歸檔預覽' if archive else '匯入／整理預覽'), 'JPEG 副本補寫缺失日期及 GPS；保留既有 EXIF，非 JPEG 原樣複製。來源不變。' if restore_metadata else ('可選取前 1,000 筆暫存媒體預覽；同名不同內容續號保留，不修改手機。' if usb else ('依預覽新檔名複製至照片庫，原始檔名與路徑保留；同名異內容另編號，不覆寫。' if archive else None)),**({'media_paths':[a.source for a in plan]} if usb else {})):
                 if cleanup:cleanup()
                 return
             def done(results):
@@ -1627,7 +1655,7 @@ class Browser(QMainWindow):
         def planned(plan):
             if cancel.is_set():return
             if not plan:return self.error('沒有需要改名或整理的檔案')
-            if not self.preview(['來源','目的'],[(a.source,a.dest) for a in plan],'移動並歸檔預覽（可復原）','同磁碟直接移動並記錄原路徑；跨磁碟先驗證複製再保留復原原檔。不覆寫。'):return
+            if not self.preview(['來源','目的','截圖分類'],[(a.source,a.dest,(namer.classification(a.source) or '一般媒體') if hasattr(namer,'classification') else '') for a in plan],'移動並歸檔預覽（可復原）','同磁碟直接移動並記錄原路徑；跨磁碟先驗證複製再保留復原原檔。不覆寫。'):return
             if QMessageBox.question(self,'再次確認移動','確定依預覽改名並移走原位置檔案？同磁碟直接移動；跨磁碟保留復原原檔。請先使用照片副本測試。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
             progress[0]=('整理驗證',0,len(plan),'')
             def report(n,total,path):progress[0]=('照片重整',n,total,path)
