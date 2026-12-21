@@ -177,6 +177,7 @@ class DuplicateRecovery:
             record=None
             try:
                 self._check_pair(p)
+                self._check_pair(k)
                 checked_file(p,digest)
                 checked_file(k,digest)
                 folder=reject_links(p.parent/RECOVERY/uuid.uuid4().hex)
@@ -201,7 +202,7 @@ class DuplicateRecovery:
                     moved.append(p)
                 errors.append((p,str(exc)))
             if progress is not None:
-                progress(len(moved),len(actions),p)
+                progress(index+1,len(actions),p)
         try:
             self._append(log,{'event':'END','count':len(moved),'errors':len(errors)})
         except OSError:
