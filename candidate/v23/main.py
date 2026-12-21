@@ -1894,8 +1894,14 @@ class Browser(QMainWindow):
             self.copy_plan(v,dst,namer)
         self._rename_work(lambda:scan_import_sources(sources,dst,extensions,cancel=cancel,progress=report),scanned,"掃描匯入來源…",control=(cancel,progress))
     def import_zip(self):
-        files,_=QFileDialog.getOpenFileNames(self,'選擇 Google Takeout ZIP','','ZIP (*.zip)')
+        if self.busy:return self.error('請等待目前作業完成')
+        logging.info('Takeout UI: choose archives')
+        try:
+            files,_=QFileDialog.getOpenFileNames(self,'選擇 Google Takeout ZIP','','ZIP (*.zip)',options=QFileDialog.Option.DontUseNativeDialog)
+        except Exception as exc:
+            logging.exception('Takeout archive selection failed');return self.error(exc)
         if not files:return
+        logging.info('Takeout UI: selected %d archives',len(files))
         dst=self.destination()
         if dst is None:return
         namer=self.naming_dialog()
@@ -1903,7 +1909,10 @@ class Browser(QMainWindow):
         restore=QMessageBox.question(self,'Takeout metadata','是否將 JSON 拍攝日期及 GPS 補寫到缺少對應資訊的 JPEG 副本？\n原始 ZIP 不變；HEIC／MOV 等格式不回寫。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes
         ws=TakeoutWorkspace(files,timezone=datetime.timezone(datetime.timedelta(hours=8)));self.stage=ws
         def cleanup():ws.__exit__(None,None,None);self.stage=None
-        def ready(w):self.copy_plan([i.path for i in w.items],dst,namer,{i.path:i for i in w.items},{i.path:str(Path(i.logical_path).parent) for i in w.items},cleanup,restore_metadata=restore)
+        def ready(w):
+            logging.info('Takeout UI: staging complete, %d media',len(w.items))
+            self.copy_plan([i.path for i in w.items],dst,namer,{i.path:i for i in w.items},{i.path:str(Path(i.logical_path).parent) for i in w.items},cleanup,restore_metadata=restore)
+        logging.info('Takeout UI: dispatch staging')
         self.begin(ws.__enter__,ready,cleanup)
     def edit_capture_date(self):
         paths=self.selected()
