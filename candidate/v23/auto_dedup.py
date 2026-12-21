@@ -1,4 +1,5 @@
 import logging
+from collections import OrderedDict
 from pathlib import Path
 from organize import duplicate_groups, checked_file, file_identity, check_identity
 from takeout import MEDIA, reject_links
@@ -31,6 +32,7 @@ def _live_pair(path, *, cache=None, cancel=None):
     parent=reject_links(p.parent).resolve(strict=True)
     if cache is not None and parent in cache:
         siblings=cache[parent]
+        cache.move_to_end(parent)
     else:
         siblings={}
         for q in parent.iterdir():
@@ -39,14 +41,18 @@ def _live_pair(path, *, cache=None, cancel=None):
             suffix=q.suffix.lower()
             if suffix in _LIVE_EXTS:
                 siblings.setdefault(q.stem.casefold(),set()).add(suffix)
-        if cache is not None:cache[parent]=siblings
+        if cache is not None:
+            cache[parent]=siblings
+            if len(cache)>8:cache.popitem(last=False)
     extensions=siblings.get(p.stem.casefold(),set())
     return bool(extensions & _LIVE_STILLS) if ext=='.mov' else '.mov' in extensions
 
 def plan_duplicates(paths, preferred, *, cancel=None, progress=None):
     preferred=reject_links(preferred).resolve(strict=True)
     result=[]
-    pair_cache={}
+    # Bound directory metadata retained during planning. Eviction only causes
+    # a fresh read; it never treats a missing cache entry as an absent pair.
+    pair_cache=OrderedDict()
     for group in duplicate_groups((Path(p) for p in paths if Path(p).suffix.lower() in MEDIA),cancel=cancel,progress=progress):
         ordered=sorted({reject_links(p).resolve(strict=True) for p in group},key=lambda p:(not p.is_relative_to(preferred),str(p).casefold(),str(p)))
         # Protect both halves even when only one is selected/visible. Do not
