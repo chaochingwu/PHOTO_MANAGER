@@ -135,6 +135,10 @@ def duplicate_groups(paths, *, cancel=None, progress=None):
         db=sqlite3.connect(str(Path(tmp)/'index.sqlite'))
         try:
             db.execute('PRAGMA cache_size=-8192')
+            db.execute('PRAGMA temp_store=FILE')
+            db.execute('PRAGMA temp.cache_size=-4096')
+            if cancel is not None:
+                db.set_progress_handler(lambda: int(cancel.is_set()), 1000)
             db.execute('CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, digest TEXT)')
             for raw in paths:
                 check(); p=reject_links(raw)
@@ -162,6 +166,9 @@ def duplicate_groups(paths, *, cancel=None, progress=None):
             check()
             if progress:progress(total,total,None)
             return result
+        except sqlite3.OperationalError:
+            check()
+            raise
         finally:
             db.close()
 
