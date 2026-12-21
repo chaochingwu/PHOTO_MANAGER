@@ -151,6 +151,9 @@ class DuplicateRecovery:
         selected={a[0] for a in actions}
         if len(selected)!=len(actions) or any(a[1] in selected for a in actions):
             raise SafetyError('保留檔不可同時移除')
+        from collections import OrderedDict
+        from auto_dedup import _live_pair
+        pair_cache=OrderedDict()
         for index,(p,k,digest) in enumerate(actions):
             if cancel is not None and cancel.is_set():
                 if return_details:return None,[],[(p,'已取消，未處理') for p,_,_ in actions]
@@ -159,8 +162,8 @@ class DuplicateRecovery:
                 raise SafetyError('無效來源')
             if p.suffix.lower() not in MEDIA or k.suffix.lower() not in MEDIA:
                 raise SafetyError('僅允許媒體檔案參與重複清理')
-            self._check_pair(p)
-            self._check_pair(k)
+            if _live_pair(p,cache=pair_cache,cancel=cancel) or _live_pair(k,cache=pair_cache,cancel=cancel):
+                raise SafetyError('Live Photo 配對檔暫不支援單獨清除')
             checked_file(p,digest)
             checked_file(k,digest)
         log=self.logs/(uuid.uuid4().hex+'.jsonl')
