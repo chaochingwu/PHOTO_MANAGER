@@ -30,7 +30,16 @@ def _live_pair(path, *, cache=None, cancel=None):
     ext=p.suffix.lower()
     if ext not in _LIVE_EXTS:return False
     parent=reject_links(p.parent).resolve(strict=True)
-    if cache is not None and parent in cache:
+    if cache is None:
+        wanted=_LIVE_STILLS if ext=='.mov' else {'.mov'}
+        stem=p.stem.casefold()
+        for q in parent.iterdir():
+            if cancel is not None and cancel.is_set():
+                raise SafetyError('去重作業已取消')
+            if q.suffix.lower() in wanted and q.stem.casefold()==stem:
+                return True
+        return False
+    if parent in cache:
         siblings=cache[parent]
         cache.move_to_end(parent)
     else:
