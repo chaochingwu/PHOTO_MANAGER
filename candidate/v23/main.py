@@ -1732,12 +1732,11 @@ class Browser(QMainWindow):
         if not paths:return self.error('目前範圍沒有可比對的照片或影片')
         def ready(plan):
             if not plan:return QMessageBox.information(self,'重複照片','沒有可安全單檔回收的重複媒體；Live Photo 配對檔保留。')
-            batch=plan[:1000]
-            notice=f'本次僅將下列 {len(batch):,} 個重複媒體移入 PRISMORA 可復原區；每組保留指定檔案。Live Photo 配對檔不會單獨移除。'
-            if len(plan)>len(batch):notice+=f'其餘 {len(plan)-len(batch):,} 個本次不處理；可重新檢查。'
-            if not self.preview(['將移入可復原區的檔案','保留的檔案'],[(p,keep) for p,keep,_ in batch],'重複媒體回收預覽',notice):return
-            if QMessageBox.question(self,'自動清理重複檔案',f'確定將預覽中 {len(batch)} 個重複媒體移入 PRISMORA 可復原區？可使用「復原重複照片」還原原路徑。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
-            self._execute_duplicate_plan(batch,None,None)
+            notice=f'本次將全部 {len(plan):,} 個重複媒體移入 PRISMORA 可復原區；每組保留指定檔案。Live Photo 配對檔不會單獨移除。'
+            if len(plan)>1000:notice+=f'畫面僅顯示前 1,000 筆，確認將處理全部 {len(plan):,} 筆。'
+            if not self.preview(['將移入可復原區的檔案','保留的檔案'],[(p,keep) for p,keep,_ in plan],'重複媒體回收預覽',notice):return
+            if QMessageBox.question(self,'自動清理重複檔案',f'確定將全部 {len(plan):,} 個重複媒體（包含未顯示的項目）移入 PRISMORA 可復原區？可使用「復原重複照片」還原原路徑。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+            self._execute_duplicate_plan(plan,None,None)
         cancel=threading.Event();progress=[(0,0,None)]
         def report(n,total,path):progress[0]=(n,total,path)
         self._rename_work(lambda:plan_duplicates(paths,self.folder,cancel=cancel,progress=report),lambda plan:ready(plan) if not cancel.is_set() else None,'正在比對重複檔案…',control=(cancel,progress))
