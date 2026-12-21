@@ -131,6 +131,7 @@ class DuplicateRecovery:
                 if p in seen or in_recovery(p) or in_recovery(keep[0]):
                     raise SafetyError('重複選取或復原區無效')
                 self._check_pair(p)
+                self._check_pair(k)
                 checked_file(p,digest)
                 seen.add(p)
                 actions.append((p,keep[0],digest))
@@ -150,12 +151,16 @@ class DuplicateRecovery:
         selected={a[0] for a in actions}
         if len(selected)!=len(actions) or any(a[1] in selected for a in actions):
             raise SafetyError('保留檔不可同時移除')
-        for p,k,digest in actions:
+        for index,(p,k,digest) in enumerate(actions):
+            if cancel is not None and cancel.is_set():
+                if return_details:return None,[],[(p,'已取消，未處理') for p,_,_ in actions]
+                raise SafetyError('重複清理預檢已取消')
             if p==k or in_recovery(p) or in_recovery(k):
                 raise SafetyError('無效來源')
             if p.suffix.lower() not in MEDIA or k.suffix.lower() not in MEDIA:
                 raise SafetyError('僅允許媒體檔案參與重複清理')
             self._check_pair(p)
+            self._check_pair(k)
             checked_file(p,digest)
             checked_file(k,digest)
         log=self.logs/(uuid.uuid4().hex+'.jsonl')
@@ -167,7 +172,7 @@ class DuplicateRecovery:
                 errors.extend((item[0],'已取消，未處理') for item in actions[index:])
                 break
             if progress is not None:
-                progress(len(moved),len(actions),p)
+                progress(index,len(actions),p)
             folder=None
             record=None
             try:
