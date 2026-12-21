@@ -2,7 +2,6 @@
 from __future__ import annotations
 import datetime as dt
 import json, shutil, stat, tempfile, zipfile, re
-from itertools import groupby
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from collections import defaultdict
@@ -108,22 +107,39 @@ class TakeoutWorkspace:
         if self._tmp: self._tmp.cleanup(); self._tmp=None
     def _extract(self, root):
         # Validate all archives and sum expanded sizes before extracting anything.
-        total=0; jobs=[]; seen=set()
-        for i, archive in enumerate(self.archives):
+        total=0
+        def members(z):
+            seen=set()
+            for info in z.infolist():
+                rel=safe_relative(info.filename.rstrip('/'))
+                if stat.S_ISLNK(info.external_attr >> 16): raise SafetyError('ZIP symlink blocked')
+                if info.is_dir(): continue
+                if rel.suffix.lower() not in MEDIA|{'.json'}: continue
+                key=rel.as_posix().casefold()
+                if key in seen: raise SafetyError(f'Duplicate ZIP member: {rel}')
+                seen.add(key)
+                yield info,rel
+        identities=[]
+        for archive in self.archives:
+            st=archive.stat()
+            identities.append((st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns))
             with zipfile.ZipFile(archive) as z:
-                for info in z.infolist():
-                    rel=safe_relative(info.filename.rstrip('/'))
-                    if stat.S_ISLNK(info.external_attr >> 16): raise SafetyError('ZIP symlink blocked')
-                    if info.is_dir(): continue
-                    if rel.suffix.lower() not in MEDIA|{'.json'}: continue
-                    key=(i,rel.as_posix().casefold())
-                    if key in seen: raise SafetyError(f'Duplicate ZIP member: {rel}')
-                    seen.add(key); total+=info.file_size; jobs.append((i,archive,info,rel))
+                for info,rel in members(z):
+                    total+=info.file_size
         if total>shutil.disk_usage(root).free: raise SafetyError('Insufficient extraction space')
         media=[]; sidecars=defaultdict(list)
-        for (i,archive), batch in groupby(jobs,key=lambda j:(j[0],j[1])):
+        remaining=total
+        for i,archive in enumerate(self.archives):
+            st=reject_links(archive).stat()
+            if (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns)!=identities[i]:
+                raise SafetyError('ZIP changed after preflight')
+            if remaining>shutil.disk_usage(root).free:
+                raise SafetyError('Insufficient extraction space')
             with zipfile.ZipFile(archive) as z:
-                for _,_,info,rel in batch:
+                for info,rel in members(z):
+                    if info.file_size>remaining or info.file_size>shutil.disk_usage(root).free:
+                        raise SafetyError('Insufficient extraction space or ZIP changed')
+                    remaining-=info.file_size
                     dest=root/str(i)/rel
                     dest.parent.mkdir(parents=True,exist_ok=True)
                     with z.open(info) as src,dest.open('xb') as out: shutil.copyfileobj(src,out)
