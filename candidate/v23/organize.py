@@ -126,21 +126,44 @@ def preview_organize(sources, root, namer, *, in_place=False, number_conflicts=F
 
 
 def duplicate_groups(paths, *, cancel=None, progress=None):
-    sizes={}; hashes={}
+    """Disk-backed candidate index; only duplicate groups enter the result."""
+    import sqlite3
+    import tempfile
     def check():
         if cancel is not None and cancel.is_set():raise SafetyError('去重規劃已取消')
-    for raw in dict.fromkeys(paths):
-        check(); p=reject_links(raw)
-        if in_recovery(p) or not p.is_file(): continue
-        sizes.setdefault(p.stat().st_size,[]).append(p)
-    candidates=[p for group in sizes.values() if len(group)>1 for p in group]
-    for i,p in enumerate(candidates):
-        if progress:progress(i,len(candidates),p)
-        check()
-        hashes.setdefault(compute_sha256(p,cancel=cancel),[]).append(p)
-    check()
-    if progress:progress(len(candidates),len(candidates),None)
-    return [tuple(g) for g in hashes.values() if len(g)>1]
+    with tempfile.TemporaryDirectory(prefix='prismora-dedup-') as tmp:
+        db=sqlite3.connect(str(Path(tmp)/'index.sqlite'))
+        try:
+            db.execute('PRAGMA cache_size=-8192')
+            db.execute('CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, digest TEXT)')
+            for raw in paths:
+                check(); p=reject_links(raw)
+                if in_recovery(p) or not p.is_file():continue
+                db.execute('INSERT OR IGNORE INTO files(path,size) VALUES (?,?)',(str(p),p.stat().st_size))
+            db.commit()
+            db.execute('CREATE INDEX size_idx ON files(size)')
+            db.execute('CREATE TEMP TABLE candidates AS SELECT path FROM files WHERE size IN (SELECT size FROM files GROUP BY size HAVING COUNT(*)>1)')
+            total=db.execute('SELECT COUNT(*) FROM candidates').fetchone()[0]
+            for i,(name,) in enumerate(db.execute('SELECT path FROM candidates')):
+                check(); p=Path(name)
+                if progress:progress(i,total,p)
+                digest=compute_sha256(p,cancel=cancel)
+                db.execute('UPDATE files SET digest=? WHERE path=?',(digest,name))
+            db.commit()
+            check()
+            db.execute('CREATE INDEX digest_idx ON files(digest)')
+            result=[]
+            for (digest,) in db.execute('SELECT digest FROM files WHERE digest IS NOT NULL GROUP BY digest HAVING COUNT(*)>1'):
+                check()
+                group=[]
+                for (name,) in db.execute('SELECT path FROM files WHERE digest=? ORDER BY rowid',(digest,)):
+                    check(); group.append(Path(name))
+                result.append(tuple(group))
+            check()
+            if progress:progress(total,total,None)
+            return result
+        finally:
+            db.close()
 
 
 class RecoverableOrganizer:
