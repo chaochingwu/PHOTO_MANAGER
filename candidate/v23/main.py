@@ -1562,19 +1562,32 @@ class Browser(QMainWindow):
         if d.exec()!=QDialog.DialogCode.Accepted:return None
         if archive:return Path(destination.text()),operation.currentIndex()==1,archive_namer(current(),archive_paths,screenshot_overrides)
         self.remove_source=allow_move and move.isChecked();return profile_namer(current())
-    def preview(self,headers,rows,title,notice=None,*,media_paths=None):
+    def preview(self,headers,rows,title,notice=None,*,media_paths=None,paged=False):
         if media_paths is not None and len(media_paths)!=len(rows):raise ValueError("預覽媒體與資料列不符")
-        d=QDialog(self);d.setWindowTitle(title);d.resize(1050,600);l=QVBoxLayout(d);l.addWidget(QLabel(f'共 {len(rows):,} 筆，顯示前 1,000 筆。'+(notice or '只複製缺漏或新命名檔案；不覆寫、不刪除。')));table=QTableWidget(min(len(rows),1000),len(headers));table.setHorizontalHeaderLabels(headers);table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        for i,row in enumerate(rows[:1000]):
-            for j,v in enumerate(row):table.setItem(i,j,QTableWidgetItem(str(v)))
-        table.horizontalHeader().setStretchLastSection(True);table.resizeColumnsToContents();l.addWidget(table)
+        d=QDialog(self);d.setWindowTitle(title);d.resize(1050,600);l=QVBoxLayout(d)
+        label=QLabel();label.setWordWrap(True);l.addWidget(label)
+        table=QTableWidget(0,len(headers));table.setHorizontalHeaderLabels(headers);table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        page=QSpinBox(d);page.setRange(1,max(1,(len(rows)+999)//1000) if paged else 1)
+        def show_page():
+            start=(page.value()-1)*1000
+            subset=rows[start:start+1000]
+            table.clearContents();table.setRowCount(len(subset))
+            for i,row in enumerate(subset):
+                for j,v in enumerate(row):table.setItem(i,j,QTableWidgetItem(str(v)))
+            label.setText(f'共 {len(rows):,} 筆，顯示 {start+1 if subset else 0:,}–{start+len(subset):,} 筆。'+(notice or '只複製缺漏或新命名檔案；不覆寫、不刪除。'))
+            table.resizeColumnsToContents()
+        table.horizontalHeader().setStretchLastSection(True);l.addWidget(table)
+        if paged:
+            nav=QHBoxLayout();nav.addWidget(QLabel('頁碼'));nav.addWidget(page);nav.addWidget(QLabel(f'/ {page.maximum():,}'));nav.addStretch();l.addLayout(nav)
+            page.valueChanged.connect(lambda _:show_page())
+        show_page()
         if media_paths is not None and table.rowCount():
             # Reuse the viewer for one selected, verified staged file at a time.
             d.setObjectName('stagedMediaPreview');table.setObjectName('stagedMediaTable')
             table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows);table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
             def view_media():
                 i=table.currentRow()
-                if 0<=i<table.rowCount():Viewer([Path(media_paths[i])],0,d).exec()
+                if 0<=i<table.rowCount():Viewer([Path(media_paths[(page.value()-1)*1000+i])],0,d).exec()
             button=QPushButton('預覽選取照片／影片');button.setObjectName('stagedMediaView');button.clicked.connect(view_media);l.addWidget(button)
             table.cellDoubleClicked.connect(lambda *_:view_media());table.selectRow(0)
         b=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);b.button(QDialogButtonBox.StandardButton.Ok).setText('確認執行');b.accepted.connect(d.accept);b.rejected.connect(d.reject);l.addWidget(b);return d.exec()==QDialog.DialogCode.Accepted
@@ -1733,8 +1746,8 @@ class Browser(QMainWindow):
         def ready(plan):
             if not plan:return QMessageBox.information(self,'重複照片','沒有可安全單檔回收的重複媒體；Live Photo 配對檔保留。')
             notice=f'本次將全部 {len(plan):,} 個重複媒體移入 PRISMORA 可復原區；每組保留指定檔案。Live Photo 配對檔不會單獨移除。'
-            if len(plan)>1000:notice+=f'畫面僅顯示前 1,000 筆，確認將處理全部 {len(plan):,} 筆。'
-            if not self.preview(['將移入可復原區的檔案','保留的檔案'],[(p,keep) for p,keep,_ in plan],'重複媒體回收預覽',notice):return
+            if len(plan)>1000:notice+=f'每頁顯示 1,000 筆，可切換頁碼，確認將處理全部 {len(plan):,} 筆。'
+            if not self.preview(['將移入可復原區的檔案','保留的檔案'],[(p,keep) for p,keep,_ in plan],'重複媒體回收預覽',notice,paged=True):return
             if QMessageBox.question(self,'自動清理重複檔案',f'確定將全部 {len(plan):,} 個重複媒體（包含未顯示的項目）移入 PRISMORA 可復原區？可使用「復原重複照片」還原原路徑。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
             self._execute_duplicate_plan(plan,None,None)
         cancel=threading.Event();progress=[(0,0,None)]
