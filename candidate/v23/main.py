@@ -1636,6 +1636,9 @@ class Browser(QMainWindow):
             return self.error('已有操作正在執行')
         manager=ImportExportManager(dest,self.engine,namer)
         usb=expected_hashes is not None
+        dedup=usb
+        if archive:
+            dedup=QMessageBox.question(self,'目的照片庫去重','是否比對目的照片庫，略過內容完全相同的照片及影片？來源保留，同名不同內容不覆蓋。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.Yes)==QMessageBox.StandardButton.Yes
         cancel=threading.Event();progress=[('匯入規劃',0,len(sources),'')]
         def report(*args):progress[0]=args
         def run(fn,done):
@@ -1655,7 +1658,7 @@ class Browser(QMainWindow):
                 if cleanup:cleanup()
                 QMessageBox.information(self,'完成',f'已驗證複製 {len(results)} 個檔案，略過相同內容 {len(matched)} 個。來源保留。\nMetadata 已補寫：{sum(bool(r.get("metadata_changed")) for r in results)}；警告：{sum(bool(r.get("warning")) for r in results)}');self.open_folder(dest)
             def publish():
-                if usb:verify_existing_imports(plan,matched,dest,cancel)
+                if dedup:verify_existing_imports(plan,matched,dest,cancel)
                 pending=tuple(a for a in plan if a.source not in matched)
                 return manager.execute_import(pending,restore_metadata=restore_metadata,cancel=cancel,progress=report)
             progress[0]=('安全匯入',0,len(plan)-len(matched),'')
@@ -1664,7 +1667,7 @@ class Browser(QMainWindow):
             plan=manager.preview_import(sources,metadata=meta,source_groups=groups,cancel=cancel,progress=report,read_dates=read_dates)
             if usb and (len(plan)!=len(expected_hashes) or any(expected_hashes.get(a.source)!=a.sha256 for a in plan)):
                 raise ValueError('USB 暫存檔在預覽前發生變更，停止匯入。')
-            return plan,find_existing_imports(plan,dest,cancel=cancel,progress=report) if usb else {}
+            return plan,find_existing_imports(plan,dest,cancel=cancel,progress=report) if dedup else {}
         run(build_plan,planned)
     def archive_selected(self):
         if self.busy:return self.error('已有操作正在執行')
