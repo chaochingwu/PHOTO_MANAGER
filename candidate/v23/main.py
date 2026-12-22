@@ -1703,7 +1703,7 @@ class Browser(QMainWindow):
         def planned(plan):
             if cancel.is_set():return
             if not plan:return self.error('沒有需要改名或整理的檔案')
-            if not self.preview(['來源','目的','截圖分類'],[(a.source,a.dest,(namer.classification(a.source) or '一般媒體') if hasattr(namer,'classification') else '') for a in plan],'移動並歸檔預覽（可復原）','同磁碟直接移動並記錄原路徑；跨磁碟先驗證複製再保留復原原檔。不覆寫。'):return
+            if not self.preview(['來源','目的','截圖分類'],[(a.source,a.dest,(namer.classification(a.source) or '一般媒體') if hasattr(namer,'classification') else '') for a in plan],'移動並歸檔預覽（可復原）','同磁碟直接移動並記錄原路徑；跨磁碟先驗證複製再保留復原原檔。不覆寫。',paged=True):return
             if QMessageBox.question(self,'再次確認移動','確定依預覽改名並移走原位置檔案？同磁碟直接移動；跨磁碟保留復原原檔。請先使用照片副本測試。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
             progress[0]=('整理驗證',0,len(plan),'')
             def report(n,total,path):progress[0]=('照片重整',n,total,path)
@@ -1716,7 +1716,7 @@ class Browser(QMainWindow):
             def finished(result):
                 log,rows=result
                 report=reconcile_after()
-                status='已停止' if cancel.is_set() else '完成'
+                status='已停止' if cancel.is_set() else ('完成' if len(rows)==len(plan) else '部分完成')
                 message=f'已整理 {len(rows)}/{len(plan)} 筆。Metadata 遷移 {report["migrated"]} 筆；封存衝突 {report["archived_conflicts"]} 筆；可從復原整理還原原路徑。'
                 native_count=sum(row.get('mode')=='native' for row in rows)
                 recovery_count=sum(bool(row.get('recovery')) for row in rows)
