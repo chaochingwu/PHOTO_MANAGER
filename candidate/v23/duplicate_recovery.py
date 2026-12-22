@@ -131,7 +131,7 @@ class DuplicateRecovery:
                 if p in seen or in_recovery(p) or in_recovery(keep[0]):
                     raise SafetyError('重複選取或復原區無效')
                 self._check_pair(p)
-                self._check_pair(k)
+                self._check_pair(keep[0])
                 checked_file(p,digest)
                 seen.add(p)
                 actions.append((p,keep[0],digest))
