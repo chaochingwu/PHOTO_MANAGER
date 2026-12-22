@@ -33,7 +33,7 @@ from iphone_usb import IPhoneUSB, ShellBridge, publish_staged_media
 import tempfile, threading, shutil
 from folder_sync import FolderSyncManager
 from folder_backup import backup
-from takeout import MEDIA, TakeoutWorkspace, reject_links
+from takeout import MEDIA, reject_links
 from catalog_db import CatalogDatabase
 from tag_editor_dialog import TagEditorDialog
 from catalog_search import search_text, split_tags, path_key, matching_keys, favorite_paths, file_matches, scan_tag_catalog
@@ -314,7 +314,7 @@ class Browser(QMainWindow):
         grouped={
             '檔案':[
                 ('開啟資料夾',self.choose_folder,'Ctrl+O'),('建立資料夾',self.create_folder,None),('',None,None),
-                ('iPhone USB 匯入…',self.import_iphone,None),('SD Card／硬碟資料夾…',self.import_folder,None),('Google Takeout…',self.import_zip,None),('選取匯出',self.export_selected,None),('',None,None),
+                ('iPhone USB 匯入…',self.import_iphone,None),('SD Card／硬碟資料夾…',self.import_folder,None),('選取匯出',self.export_selected,None),('',None,None),
                 ('外部開啟',self.external,None),('在檔案總管開啟',lambda:QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.folder))),None),('',None,None),('結束',self.close,None)],
             '檢視':[
                 ('大圖',self.view,'Return'),('上一頁',lambda:self.go(-1),'Alt+Left'),('下一頁',lambda:self.go(1),'Alt+Right'),('上層資料夾',lambda:self.open_folder(self.folder.parent),'Alt+Up'),('下層資料夾',self.enter_child,'Alt+Down'),('重新整理',lambda:self.open_folder(self.folder,False),'F5'),('',None,None),
@@ -767,7 +767,7 @@ class Browser(QMainWindow):
         d=shutil.disk_usage(self.folder);QMessageBox.information(self,'磁碟容量',f'總容量 {d.total/2**30:.2f} GiB\n可用 {d.free/2**30:.2f} GiB')
     def shortcuts(self):QMessageBox.information(self,'快捷鍵','Ctrl+O 開啟資料夾\nF5 重新整理\nF2 重新命名\nCtrl+A 全選縮圖\nCtrl+= / Ctrl++ 放大縮圖\nCtrl+- 縮小縮圖\nCtrl+滾輪 縮圖大小\n大圖：滾輪縮放、拖曳、左右鍵、F11 全螢幕、ESC 返回')
     def about(self): create_about(self).exec()
-    def beta_limits(self): QMessageBox.information(self,'V'+VERSION,'自動 SHA256 重複檔案檢查（資源回收筒）、命名規則範本、縮圖快取。同磁碟整理採原生移動及復原紀錄；跨磁碟保留驗證後的復原原檔，無永久刪除。影片內部播放需 Windows 支援的編碼；iPhone USB 直接匯入為待實機驗證功能：需手機解鎖、信任及 Windows 能辨識；保留原始檔。JPEG 拍攝日期可經確認後原地修改；Takeout 可補寫缺失 JPEG 日期及 GPS，不改動來源，非 JPEG 不回寫。尚待 Windows 實機完整驗收。')
+    def beta_limits(self): QMessageBox.information(self,'V'+VERSION,'自動 SHA256 重複檔案檢查（資源回收筒）、命名規則範本、縮圖快取。同磁碟整理採原生移動及復原紀錄；跨磁碟保留驗證後的復原原檔，無永久刪除。影片內部播放需 Windows 支援的編碼；iPhone USB 直接匯入為待實機驗證功能：需手機解鎖、信任及 Windows 能辨識；保留原始檔。JPEG 拍攝日期可經確認後原地修改；尚待 Windows 實機完整驗收。')
     def choose_folder(self):
         p=QFileDialog.getExistingDirectory(self,'開啟資料夾',str(self.folder));
         if p:self.open_folder(Path(p))
@@ -1910,27 +1910,6 @@ class Browser(QMainWindow):
             if not v:return self.error("沒有符合所選副檔名的檔案")
             self.copy_plan(v,dst,namer)
         self._rename_work(lambda:scan_import_sources(sources,dst,extensions,cancel=cancel,progress=report),scanned,"掃描匯入來源…",control=(cancel,progress))
-    def import_zip(self):
-        if self.busy:return self.error('請等待目前作業完成')
-        logging.info('Takeout UI: choose archives')
-        try:
-            files,_=QFileDialog.getOpenFileNames(self,'選擇 Google Takeout ZIP','','ZIP (*.zip)',options=QFileDialog.Option.DontUseNativeDialog)
-        except Exception as exc:
-            logging.exception('Takeout archive selection failed');return self.error(exc)
-        if not files:return
-        logging.info('Takeout UI: selected %d archives',len(files))
-        dst=self.destination()
-        if dst is None:return
-        namer=self.naming_dialog()
-        if namer is None:return
-        restore=QMessageBox.question(self,'Takeout metadata','是否將 JSON 拍攝日期及 GPS 補寫到缺少對應資訊的 JPEG 副本？\n原始 ZIP 不變；HEIC／MOV 等格式不回寫。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes
-        ws=TakeoutWorkspace(files,timezone=datetime.timezone(datetime.timedelta(hours=8)));self.stage=ws
-        def cleanup():ws.__exit__(None,None,None);self.stage=None
-        def ready(w):
-            logging.info('Takeout UI: staging complete, %d media',len(w.items))
-            self.copy_plan([i.path for i in w.items],dst,namer,{i.path:i for i in w.items},{i.path:str(Path(i.logical_path).parent) for i in w.items},cleanup,restore_metadata=restore)
-        logging.info('Takeout UI: dispatch staging')
-        self.begin(ws.__enter__,ready,cleanup)
     def edit_capture_date(self):
         paths=self.selected()
         if not paths:return self.error('請先選取 JPEG 照片')
