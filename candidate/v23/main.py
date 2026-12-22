@@ -1715,6 +1715,11 @@ class Browser(QMainWindow):
                 report=reconcile_after()
                 status='已停止' if cancel.is_set() else '完成'
                 message=f'已整理 {len(rows)}/{len(plan)} 筆。Metadata 遷移 {report["migrated"]} 筆；封存衝突 {report["archived_conflicts"]} 筆；可從復原整理還原原路徑。'
+                native_count=sum(row.get('mode')=='native' for row in rows)
+                recovery_count=sum(bool(row.get('recovery')) for row in rows)
+                message+=chr(10)+f'同磁碟直接搬移：{native_count:,}；跨磁碟保留復原原檔：{recovery_count:,}；計畫未完成：{len(plan)-len(rows):,}。'
+                if recovery_count:message+=chr(10)+'復原原檔位於來源資料夾的復原區，並非搬移失敗；請勿直接刪除。'
+                if log:message+=chr(10)+f'完整操作日誌：{log}'
                 if report['warnings']:message+=chr(10)+'部分 Metadata 尚待核對，原始紀錄已保留。'
                 QMessageBox.information(self,status,message);self.open_folder(dst)
             def failed():
