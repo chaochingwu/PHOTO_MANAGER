@@ -84,6 +84,36 @@ class DedupReaderBarrier(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertTrue(self.b.exists())
 
+    def test_collision_retry_revalidates_and_succeeds(self):
+        calls=[]
+        def trash(path):
+            calls.append(path)
+            if len(calls)==1:raise FileExistsError('The file exists.')
+            Path(path).rename(Path(path).with_suffix('.recycled'))
+        moved, errors=recycle_after_readers(self.plan,trash,lambda _:True)
+        self.assertEqual((moved,errors),([self.b],[]))
+        self.assertEqual(len(calls),2)
+        self.assertEqual(self.a.read_bytes(),b'synthetic')
+
+    def test_collision_changed_candidate_never_retries(self):
+        def trash(path):
+            Path(path).write_bytes(b'changed')
+            raise FileExistsError('The file exists.')
+        action=Mock(side_effect=trash)
+        moved,errors=recycle_after_readers(self.plan,action,lambda _:True)
+        self.assertFalse(moved)
+        self.assertEqual(len(errors),1)
+        action.assert_called_once()
+        self.assertEqual(self.b.read_bytes(),b'changed')
+
+    def test_collision_persistent_failure_stops_after_two_calls(self):
+        action=Mock(side_effect=FileExistsError('The file exists.'))
+        moved,errors=recycle_after_readers(self.plan,action,lambda _:True)
+        self.assertFalse(moved)
+        self.assertEqual(len(errors),1)
+        self.assertEqual(action.call_count,2)
+        self.assertTrue(self.a.exists() and self.b.exists())
+
     def test_ui_contract(self):
         tree=ast.parse(Path(__file__).with_name('main.py').read_text(encoding='utf-8'))
         browser=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='Browser')
