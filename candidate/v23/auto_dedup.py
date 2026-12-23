@@ -97,7 +97,23 @@ def recycle_duplicates(plan, trash, *, cancel=None, progress=None):
             # Bounded progress logging without photo paths. Native faults may
             # bypass Python exceptions; distinguish recycle from UI completion.
             if i==0 or i%100==0 or i==len(plan)-1:logging.info('Dedup native recycle: %d/%d',i+1,len(plan))
-            trash(str(p)); moved.append(p)
+            try:
+                trash(str(p))
+            except OSError as exc:
+                # Retry only a reported name collision, never an ambiguous
+                # missing source or a changed candidate/keeper.
+                if not (isinstance(exc, FileExistsError) or getattr(exc,'winerror',None) in (80,183) or str(exc).strip().rstrip('.').casefold()=='the file exists'):
+                    raise
+                if cancel is not None and cancel.is_set():raise SafetyError('去重作業已取消')
+                check_identity(keep,keeper_id);check_identity(p,candidate_id)
+                checked_file(keep,digest);checked_file(p,digest)
+                if _live_pair(p,cancel=cancel) or _live_pair(keep,cancel=cancel):
+                    raise SafetyError('Live Photo 配對檔保留，不支援單獨回收')
+                if cancel is not None and cancel.is_set():raise SafetyError('去重作業已取消')
+                check_identity(keep,keeper_id);check_identity(p,candidate_id)
+                logging.warning('Dedup native recycle collision: one verified retry')
+                trash(str(p))
+            moved.append(p)
         except Exception as e: errors.append((p,str(e)))
     if progress is not None:progress(len(moved)+len(errors),len(plan),None)
     return moved,errors
