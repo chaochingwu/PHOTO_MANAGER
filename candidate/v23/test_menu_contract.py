@@ -22,7 +22,8 @@ class MenuContract(unittest.TestCase):
             self.assertIn(label,labels)
     def test_new_menu_roles(self):
         groups={key.value:set(self.labels(value)) for key,value in zip(self.groups.keys,self.groups.values)}
-        self.assertTrue({'iPhone USB 匯入…','Google Takeout…','SD Card／硬碟資料夾…'}<=groups['檔案'])
+        self.assertTrue({'iPhone USB 匯入…','SD Card／硬碟資料夾…'}<=groups['檔案'])
+        self.assertNotIn('Google Takeout…',groups['檔案'])
         self.assertTrue({'剪下','複製','貼上','刪除','全選'}<=groups['編輯'])
         self.assertTrue({'批次重新命名','影像編輯器','使用外部編輯器…','新增外部程式…','移除外部程式…'}<=groups['工具'])
         self.assertIn('詳細資料',groups['檢視'])
