@@ -33,7 +33,7 @@ from iphone_usb import IPhoneUSB, ShellBridge, publish_staged_media
 import tempfile, threading, shutil
 from folder_sync import FolderSyncManager
 from folder_backup import backup
-from takeout import MEDIA, reject_links, TakeoutWorkspace
+from takeout import MEDIA, reject_links
 from catalog_db import CatalogDatabase
 from tag_editor_dialog import TagEditorDialog
 from catalog_search import search_text, split_tags, path_key, matching_keys, favorite_paths, file_matches, scan_tag_catalog
@@ -314,7 +314,7 @@ class Browser(QMainWindow):
         grouped={
             '檔案':[
                 ('開啟資料夾',self.choose_folder,'Ctrl+O'),('建立資料夾',self.create_folder,None),('',None,None),
-                ('iPhone USB 匯入…',self.import_iphone,None),('SD Card／硬碟資料夾…',self.import_folder,None),('Google Takeout…',self.import_zip,None),('選取匯出',self.export_selected,None),('',None,None),
+                ('iPhone USB 匯入…',self.import_iphone,None),('SD Card／硬碟資料夾…',self.import_folder,None),('選取匯出',self.export_selected,None),('',None,None),
                 ('外部開啟',self.external,None),('在檔案總管開啟',lambda:QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.folder))),None),('',None,None),('結束',self.close,None)],
             '檢視':[
                 ('大圖',self.view,'Return'),('上一頁',lambda:self.go(-1),'Alt+Left'),('下一頁',lambda:self.go(1),'Alt+Right'),('上層資料夾',lambda:self.open_folder(self.folder.parent),'Alt+Up'),('下層資料夾',self.enter_child,'Alt+Down'),('重新整理',lambda:self.open_folder(self.folder,False),'F5'),('',None,None),
@@ -1890,28 +1890,6 @@ class Browser(QMainWindow):
         buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);layout.addWidget(buttons)
         if dialog.exec()!=QDialog.DialogCode.Accepted:return None
         return {ext for ext,c in checks if c.isChecked()}
-    def import_zip(self):
-        import datetime
-        if self.busy:return self.error('請等待目前作業完成')
-        logging.info('Takeout UI: choose archives')
-        try:
-            files,_=QFileDialog.getOpenFileNames(self,'選擇 Google Takeout ZIP','','ZIP (*.zip)',options=QFileDialog.Option.DontUseNativeDialog)
-        except Exception as exc:
-            logging.exception('Takeout archive selection failed');return self.error(exc)
-        if not files:return
-        logging.info('Takeout UI: selected %d archives',len(files))
-        dst=self.destination()
-        if dst is None:return
-        namer=self.naming_dialog()
-        if namer is None:return
-        restore=QMessageBox.question(self,'Takeout metadata','是否將 JSON 拍攝日期及 GPS 補寫到缺少對應資訊的 JPEG 副本？\n原始 ZIP 不變；HEIC／MOV 等格式不回寫。',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes
-        ws=TakeoutWorkspace(files,timezone=datetime.timezone(datetime.timedelta(hours=8)));self.stage=ws
-        def cleanup():ws.__exit__(None,None,None);self.stage=None
-        def ready(w):
-            logging.info('Takeout UI: staging complete, %d media',len(w.items))
-            self.copy_plan([i.path for i in w.items],dst,namer,{i.path:i for i in w.items},{i.path:str(Path(i.logical_path).parent) for i in w.items},cleanup,restore_metadata=restore)
-        logging.info('Takeout UI: dispatch staging')
-        self.begin(ws.__enter__,ready,cleanup)
     def import_folder(self):
         sources=[]
         while True:
